@@ -1,0 +1,10 @@
+[package]
+name = "cedarspan"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+description = "Durable single-node column families and transaction change feed"
+license = "MIT"
+
+[profile.release]
+panic = "abort"
