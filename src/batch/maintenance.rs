@@ -1,12 +1,13 @@
 use super::Engine;
 use crate::family::Family;
 use crate::family::range;
-use crate::family::table::{MAX_BYTES, Run};
+use crate::family::table::{MAX_BYTES, MAX_ROWS, Run};
 use crate::recovery::checkpoint::{Capture, Checkpoint};
 use crate::recovery::control::Stage;
 use crate::version::{MAX_TABLES, disk};
 use crate::{Error, FamilyId, Result, Seq};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Flush {
@@ -120,24 +121,56 @@ impl Engine {
         if runs.len() < 2 {
             return Ok(Compaction { family: id, through, table: None, retired: 0, bytes: 0 });
         }
-        let number = manifest.allocate_table()?;
+        // Split the merged key space into table-sized chunks before allocating any
+        // table identity, so a budget failure leaves the manifest untouched.
+        let chunks = range::consolidate_split(runs.iter().map(|run| run.rows.as_ref()), MAX_BYTES, MAX_ROWS)?;
+        if chunks.len() > MAX_TABLES {
+            return Err(Error::Limit(format!("family {name} table limit reached during compaction")));
+        }
+        // When the merged projection cannot reduce the run count, rewriting the
+        // files yields no structural benefit. Skipping here also keeps the
+        // background scheduler from compacting the same full family forever.
+        if chunks.len() >= runs.len() {
+            return Ok(Compaction { family: id, through, table: None, retired: 0, bytes: 0 });
+        }
+        let mut numbers = Vec::with_capacity(chunks.len());
+        for _ in 0..chunks.len() {
+            numbers.push(manifest.allocate_table()?);
+        }
         manifest.bump()?;
-        let rows = range::consolidate(runs.iter().map(|run| run.rows.as_ref()), MAX_BYTES)?;
         let dir = self.root.join("tables");
-        let run = self.persistence(Run::save(&dir, id, number, rows.into()))?;
+        // Every replacement table is fully written and synced before the manifest
+        // moves. A process exit here leaves only unreferenced files, which recovery
+        // discards while the old manifest keeps serving the old file set.
+        let mut installed = Vec::with_capacity(chunks.len());
+        let mut bytes = 0;
+        for (number, chunk) in numbers.into_iter().zip(chunks) {
+            match self.persistence(Run::save(&dir, id, number, Arc::new(chunk))) {
+                Ok(run) => {
+                    bytes += run.descriptor.bytes;
+                    installed.push(run);
+                }
+                Err(error) => {
+                    self.stop_writes.store(true, std::sync::atomic::Ordering::Release);
+                    return Err(error);
+                }
+            }
+        }
         self.control.at(Stage::TableReady);
-        let bytes = run.descriptor.bytes;
         let version = manifest.families.get_mut(&id).expect("valid family");
         let retired = version.tables.iter().map(|table| table.filename(id)).collect::<Vec<_>>();
-        version.tables = vec![run.descriptor.clone()];
+        version.tables = installed.iter().map(|run| run.descriptor.clone()).collect();
+        // The single manifest rename is the publication boundary: readers see
+        // either the complete old file set or the complete replacement set.
         self.persistence(manifest.publish(&self.root))?;
         self.control.at(Stage::ManifestSync);
+        let first = installed.first().map(|run| run.descriptor.number);
         {
             let mut state = self.state.write().unwrap();
             state.manifest = manifest;
-            state.families.get_mut(&id).expect("valid family").install_compaction(run);
+            state.families.get_mut(&id).expect("valid family").install_compaction(installed);
         }
         let retired = self.persistence(disk::retire(&dir, retired))?;
-        Ok(Compaction { family: id, through, table: Some(number), retired, bytes })
+        Ok(Compaction { family: id, through, table: first, retired, bytes })
     }
 }

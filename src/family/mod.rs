@@ -84,8 +84,8 @@ impl Family {
         }
     }
 
-    pub fn install_compaction(&mut self, run: Run) {
-        self.runs = vec![run];
+    pub fn install_compaction(&mut self, runs: Vec<Run>) {
+        self.runs = runs;
     }
 
     pub fn get(&self, key: &[u8]) -> Option<&Cell> {

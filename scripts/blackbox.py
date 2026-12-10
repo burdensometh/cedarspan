@@ -299,6 +299,81 @@ def verify_visibility(bin_path, root):
     print("public commit publication boundary, wakeup and bounded pinned views: OK", flush=True)
 
 
+def verify_split_compaction(bin_path, root):
+    # A merged projection larger than one table must compact into several
+    # in-limit files, and an exit between the table writes and the manifest
+    # rename may expose only the complete old set or the complete new set.
+    db = root / "split"
+    keys = 10_000
+    # Hex payload: 32_000 hex chars decode to ~15.6 KiB per row; 15 rows per
+    # batch (~470 KiB, under the 512 KiB batch limit) merge to ~156 MiB,
+    # past the 128 MiB per-table limit.
+    value = "ab" * 16_000
+    batch_rows = 15
+    with Server(bin_path, db) as srv, srv.connect() as conn:
+        conn.req("CREATE wide")
+        for base in range(0, keys, batch_rows):
+            ops = " ".join(
+                f"P:wide:{index:06x}:{value}" for index in range(base, min(base + batch_rows, keys))
+            )
+            conn.req(f"BATCH b{base} {ops}")
+            conn.req("FLUSH wide")
+        # A second run also carries a hot-key overwrite and a tombstone that
+        # must read correctly wherever the split boundary lands.
+        conn.req(f"BATCH rewrite P:wide:000000:{('01' * 4)} D:wide:{keys // 2:06x}")
+        conn.req("FLUSH wide")
+        old_tables = set(path.name for path in db.joinpath("tables").glob("*.sst"))
+        assert len(old_tables) >= 2
+        old_generation = named_status(conn)["generation"]
+    with Server(bin_path, db, "--crash-at", "table-ready") as srv:
+        crashing_request(srv, "COMPACT wide")
+    # The manifest never moved: every published table is from the old set, and
+    # the fully written replacement files survive only as unreferenced orphans.
+    physical = set(path.name for path in db.joinpath("tables").glob("*.sst"))
+    assert old_tables <= physical
+    with Server(bin_path, db) as srv, srv.connect() as conn:
+        status = named_status(conn)
+        assert status["generation"] == old_generation
+        assert status["orphans"] > 0
+        assert family_status(conn, "wide")[7] == len(old_tables)
+        hot = conn.req("GET wide 000000")
+        assert hot[2] == f"{hot[1]}:01010101"
+        assert conn.req(f"GET wide {keys // 2:06x}")[2].endswith(":!")
+    # Retrying the compaction publishes the whole split set atomically; every
+    # resulting file stays within the 128 MiB table limit.
+    with Server(bin_path, db) as srv, srv.connect() as conn:
+        reply = conn.req("COMPACT wide")
+        assert reply[0] == "COMPACT" and int(reply[4]) == len(old_tables)
+        sizes, after = [], 0
+        while True:
+            page = conn.req(f"RUNS wide {after} 32 VERIFY")
+            tables = [field for field in page[5:] if field.startswith("T:")]
+            sizes.extend(int(field[2:].split(":")[4]) for field in tables)
+            if page[4] == "0":
+                break
+            after = tables[-1][2:].split(":")[0]
+        assert len(sizes) >= 2 and all(0 < size <= 128 * 1024 * 1024 for size in sizes)
+        assert conn.req("GET wide 000000")[2].endswith(":01010101")
+        assert conn.req(f"GET wide {keys // 2:06x}")[2].endswith(":!")
+        # Page through the whole split family: the merge examines every key
+        # (including the tombstone) but emits only the live rows. The reply is
+        # SCAN view_seq more examined rows..., so more is field 2, examined 3.
+        cursor, examined, live_rows = "*", 0, 0
+        while True:
+            scan = conn.req(f"SCAN wide * * F {cursor} 256")
+            examined += int(scan[3])
+            live_rows += len(scan) - 4
+            if int(scan[2]) == 0:
+                break
+            cursor = scan[-1].split(":", 1)[0]
+        # Paging across the split files visits every source entry (the merge
+        # examines each run, so duplicates count twice); only the live rows are
+        # emitted and the tombstoned key is absent from the row count.
+        assert examined >= keys and live_rows == keys - 1
+    assert not list(db.joinpath("tables").glob("*.pending"))
+    print("public split compaction limits and atomic publication: OK", flush=True)
+
+
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--bin", type=Path, required=True)
@@ -306,8 +381,9 @@ def main():
     executable = args.bin.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="cedarspan-public-") as work:
         root = Path(work)
-        for check in [verify_base, verify_wal, verify_tables, verify_overlap, verify_consumer,
-                      verify_worker, verify_visibility]:
+        for check in [verify_base, verify_wal, verify_tables, verify_overlap,
+                      verify_split_compaction, verify_consumer, verify_worker,
+                      verify_visibility]:
             check(executable, root)
 
 

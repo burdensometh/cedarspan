@@ -105,8 +105,12 @@ impl FamilyVersion {
             }
             tables.push(table);
         }
-        if tables.windows(2).any(|w| w[0].number >= w[1].number || w[0].max_seq >= w[1].min_seq) {
-            return Err(Error::Corrupt(format!("unsorted or overlapping run revisions for {name}")));
+        // Table numbers stay strictly ordered, but revision ranges may overlap:
+        // a split compaction writes several tables whose disjoint key spaces can
+        // share the same revision span. Key uniqueness is checked per table on
+        // load and reads reconcile duplicates across runs by highest revision.
+        if tables.windows(2).any(|w| w[0].number >= w[1].number) {
+            return Err(Error::Corrupt(format!("unsorted run identities for {name}")));
         }
         Ok(Self { id, name, frontier, tables })
     }

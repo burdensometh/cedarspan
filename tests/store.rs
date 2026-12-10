@@ -1,6 +1,7 @@
 use cedarspan::batch::model::{Condition, Mutation, Request, Test};
 use cedarspan::batch::{Engine, Options};
 use cedarspan::family::range::{Direction, Range};
+use cedarspan::family::table::MAX_BYTES;
 use cedarspan::feed::Start;
 use cedarspan::{Error, recovery};
 use std::path::{Path, PathBuf};
@@ -112,4 +113,110 @@ fn tombstones_ranges_pinned_views_and_condition_order() {
     assert_eq!(old.scan("a", &Range::default(), 8).unwrap().rows.len(), 3);
     assert_eq!(engine.view().get("a", &[0]).unwrap().unwrap().value, None);
     assert_eq!(engine.runs("a", 0, 4, true).unwrap().runs.len(), 1);
+}
+
+#[test]
+fn compaction_splits_into_multiple_tables_within_the_file_limit() {
+    // Several flushed runs whose merged projection exceeds one sorted table
+    // must still compact: every produced file stays within MAX_BYTES, hot keys
+    // and deletions resolve correctly across split boundaries, and a view
+    // pinned before compaction remains fully pageable.
+    let root = Temp::new();
+    let engine = Engine::open(root.store(), Options::default()).unwrap();
+    engine.create_family("big").unwrap();
+
+    // Values cap at 16 KiB, batches at 256 mutations / 512 KiB payload and
+    // active memory at 64 MiB. Build the family through 275 small flushes of
+    // 40 rows at ~12 KiB each; the merged projection is ~135 MiB, beyond the
+    // 128 MiB per-table limit but legal once split across files.
+    const ROWS: u32 = 11_000;
+    const VALUE_LEN: usize = 12 * 1024;
+    const BATCH: u32 = 40;
+    let mut flushed = 0;
+    for base in (0..ROWS).step_by(BATCH as usize) {
+        let end = (base + BATCH).min(ROWS);
+        let writes = (base..end)
+            .map(|index| mutation("big", &index.to_be_bytes(), Some(&vec![0xa5; VALUE_LEN])))
+            .collect();
+        engine.commit(request(&format!("put-{base}"), writes)).unwrap();
+        engine.flush("big").unwrap();
+        flushed += 1;
+    }
+
+    // Overwrite a hot key near each end of the order and delete another so the
+    // revisions and tombstones must survive the split boundaries.
+    engine.commit(request("rewrite", vec![
+        mutation("big", &0u32.to_be_bytes(), Some(b"first")),
+        mutation("big", &(ROWS - 1).to_be_bytes(), Some(b"last")),
+        mutation("big", &(ROWS / 2).to_be_bytes(), None),
+    ])).unwrap();
+    engine.flush("big").unwrap();
+    let old = engine.view();
+
+    let report = engine.compact("big").unwrap();
+    assert!(report.table.is_some());
+    assert_eq!(report.retired, flushed + 1);
+    // The merged projection is larger than one file, so at least two tables
+    // were produced and every physical file is within the per-file limit.
+    let runs = engine.runs("big", 0, 32, true).unwrap();
+    assert!(runs.runs.len() >= 2, "expected split output, got {}", runs.runs.len());
+    for run in &runs.runs {
+        assert!(run.descriptor.bytes <= MAX_BYTES as u64);
+        assert!(run.descriptor.rows > 0);
+    }
+    // Adjacent tables cover disjoint, ordered key spaces.
+    for pair in runs.runs.windows(2) {
+        assert!(pair[0].last_key < pair[1].first_key);
+        assert!(pair[0].descriptor.number < pair[1].descriptor.number);
+    }
+
+    // Hot-key overwrite and the tombstone read correctly regardless of where
+    // the split landed.
+    assert_eq!(engine.view().get("big", &0u32.to_be_bytes()).unwrap().unwrap().value, Some(b"first".to_vec()));
+    assert_eq!(engine.view().get("big", &(ROWS - 1).to_be_bytes()).unwrap().unwrap().value, Some(b"last".to_vec()));
+    assert_eq!(engine.view().get("big", &(ROWS / 2).to_be_bytes()).unwrap().unwrap().value, None);
+    let untouched = engine.view().get("big", &1u32.to_be_bytes()).unwrap().unwrap();
+    assert_eq!(untouched.value.unwrap().len(), VALUE_LEN);
+
+    // The pre-compaction view is still fully pageable across the retired runs.
+    let mut seen = 0usize;
+    let mut after = None;
+    loop {
+        let range = Range { after: after.clone(), ..Range::default() };
+        let page = old.scan("big", &range, 128).unwrap();
+        seen += page.rows.len();
+        match page.more {
+            true => after = Some(page.rows.last().unwrap().key.clone()),
+            false => break,
+        }
+    }
+    assert_eq!(seen, (ROWS - 1) as usize); // one live row is the tombstone
+    // The same paging on the current split view yields the same live row count.
+    let mut seen_now = 0usize;
+    let mut after = None;
+    loop {
+        let range = Range { after: after.clone(), ..Range::default() };
+        let page = engine.view().scan("big", &range, 128).unwrap();
+        seen_now += page.rows.len();
+        match page.more {
+            true => after = Some(page.rows.last().unwrap().key.clone()),
+            false => break,
+        }
+    }
+    assert_eq!(seen_now, (ROWS - 1) as usize);
+
+    // Reopening the directory reconstructs every split table and the WAL audit
+    // projection agrees with the on-disk merge.
+    let split_count = runs.runs.len();
+    drop(old);
+    drop(runs);
+    drop(engine);
+    let reopened = Engine::open(root.store(), Options::default()).unwrap();
+    assert_eq!(reopened.view().get("big", &0u32.to_be_bytes()).unwrap().unwrap().value, Some(b"first".to_vec()));
+    assert_eq!(reopened.view().get("big", &(ROWS / 2).to_be_bytes()).unwrap().unwrap().value, None);
+    drop(reopened);
+    let inspection = recovery::inspect(root.store(), true).unwrap();
+    let family = inspection.families.iter().find(|family| family.name == "big").unwrap();
+    assert_eq!(family.tables, split_count);
+    assert!(inspection.unreferenced_tables.is_empty());
 }
