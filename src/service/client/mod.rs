@@ -1,7 +1,9 @@
 mod consume;
+mod history;
 mod snapshot;
 
 pub use consume::{ConsumeOptions, consume};
+pub use history::{HistoryOptions, history};
 pub use snapshot::{DumpOptions, dump};
 
 use super::wire::{self, Line};

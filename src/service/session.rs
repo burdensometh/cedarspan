@@ -4,6 +4,7 @@ use super::wire::{self, flag, hex};
 use super::{Permit, ViewQuota};
 use crate::batch::Engine;
 use crate::batch::View;
+use crate::batch::model::Commit;
 use crate::batch::worker::Supervisor;
 use crate::family::Cell;
 use crate::feed::Delivery;
@@ -43,6 +44,19 @@ fn append_cell(out: &mut String, view: &View, (family, key): Target) -> Result<(
     Ok(())
 }
 
+fn append_operations(out: &mut String, commit: &Commit) {
+    for write in &commit.request.writes {
+        match &write.value {
+            Some(value) => {
+                write!(out, ",P:{}:{}:{}", write.family, hex(&write.key), hex(value)).unwrap();
+            }
+            None => {
+                write!(out, ",D:{}:{}", write.family, hex(&write.key)).unwrap();
+            }
+        }
+    }
+}
+
 fn change_page(delivery: Delivery) -> String {
     let mut out = format!(
         "POLL {} {} {} {}",
@@ -50,18 +64,27 @@ fn change_page(delivery: Delivery) -> String {
     );
     for commit in delivery.commits {
         write!(out, " {},{}", commit.seq, commit.request.token.as_deref().unwrap_or("-")).unwrap();
-        for write in &commit.request.writes {
-            match &write.value {
-                Some(value) => {
-                    write!(out, ",P:{}:{}:{}", write.family, hex(&write.key), hex(value)).unwrap();
-                }
-                None => {
-                    write!(out, ",D:{}:{}", write.family, hex(&write.key)).unwrap();
-                }
-            }
-        }
+        append_operations(&mut out, &commit);
     }
     out
+}
+
+fn history_page(engine: &Engine, after: Seq, through: Option<Seq>, families: &[String], limit: usize) -> Result<String> {
+    let page = engine.history(after, through, families, limit)?;
+    let mut out = format!(
+        "HISTORY {} {} {} {} {}",
+        page.after, page.through, page.observed, flag(page.more), page.commits.len()
+    );
+    for commit in &page.commits {
+        write!(
+            out, " {},{},{}",
+            commit.seq,
+            commit.request.token.as_deref().unwrap_or("-"),
+            commit.request.checks.len(),
+        ).unwrap();
+        append_operations(&mut out, commit);
+    }
+    Ok(out)
 }
 
 fn status(engine: &Engine) -> String {
@@ -208,6 +231,9 @@ impl Session {
             }
             Command::Status => status(engine),
             Command::Wal { after, limit } => segment_page(engine, after, limit)?,
+            Command::History { after, through, families, limit } => {
+                history_page(engine, after, through, &families, limit)?
+            }
             Command::Runs { family, after, limit, verify } => run_page(engine, &family, after, limit, verify)?,
             Command::Wait { after, milliseconds } => {
                 format!("WAIT {}", engine.wait_after(after, Duration::from_millis(milliseconds))?)

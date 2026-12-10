@@ -1,4 +1,5 @@
 pub mod model;
+mod history;
 mod inventory;
 mod maintenance;
 mod subscriptions;
@@ -20,6 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::Duration;
 
 pub use maintenance::{Compaction, Flush};
+pub use history::{HistoryPage, MAX_HISTORY_PAGE};
 pub use inventory::{InventoryPage, RunInfo};
 pub use subscriptions::SubscriptionStatus;
 

@@ -40,6 +40,7 @@ pub enum Command {
     Compact(String),
     Status,
     Wal { after: Seq, limit: usize },
+    History { after: Seq, through: Option<Seq>, families: Vec<String>, limit: usize },
     Runs { family: String, after: u64, limit: usize, verify: bool },
     Wait { after: Seq, milliseconds: u64 },
     Subscribe { name: String, start: Start, families: Vec<String> },
@@ -53,7 +54,7 @@ pub enum Command {
     Auto(automation::Command),
 }
 
-pub const COMMANDS: &str = "PING QUIT HELP CREATE BATCH PIN UNPIN FAMILIES GET MULTIGET SCAN FLUSH COMPACT STATUS WAL RUNS WAIT SUBSCRIBE UNSUBSCRIBE POLL ACK SUBS CONTROL RESUME CHECKPOINT AUTO";
+pub const COMMANDS: &str = "PING QUIT HELP CREATE BATCH PIN UNPIN FAMILIES GET MULTIGET SCAN FLUSH COMPACT STATUS WAL HISTORY RUNS WAIT SUBSCRIBE UNSUBSCRIBE POLL ACK SUBS CONTROL RESUME CHECKPOINT AUTO";
 
 fn target(field: &str) -> Result<Target> {
     let (family, key) = field.split_once(':')
@@ -169,6 +170,15 @@ pub fn parse(line: &str) -> Result<Command> {
         ["WAL", after, limit] => Ok(Command::Wal {
             after: number(after, "segment cursor")?,
             limit: number(limit, "segment limit")?,
+        }),
+        ["HISTORY", after, through, selection, limit] => Ok(Command::History {
+            after: number(after, "history cursor")?,
+            through: match *through {
+                "*" => None,
+                cutoff => Some(number(cutoff, "history cutoff")?),
+            },
+            families: selectors(selection)?,
+            limit: number(limit, "history limit")?,
         }),
         ["RUNS", family, after, limit, mode] => {
             let verify = match *mode {

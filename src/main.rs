@@ -2,7 +2,7 @@ use cedarspan::batch::{Engine, Options};
 use cedarspan::batch::worker::Policy;
 use cedarspan::family::range::{Direction, Range};
 use cedarspan::recovery::control::Control;
-use cedarspan::service::client::{self, Client, ConsumeOptions, DumpOptions};
+use cedarspan::service::client::{self, Client, ConsumeOptions, DumpOptions, HistoryOptions};
 use cedarspan::service::{self, Settings, wire};
 use cedarspan::{Error, Result, recovery};
 use std::collections::BTreeMap;
@@ -24,6 +24,8 @@ Cedarspan storage service
   inspect --dir DIR [--deep]
   compare --left DIR --right DIR [--require-prefix]
   log --dir DIR [--after SEQ] [--through SEQ] [--families LIST] [--limit N]
+  history [--address IP:PORT] [--timeout-ms N] [--after SEQ] [--through SEQ]
+          [--families LIST] [--page N]
   request [--address IP:PORT] [--timeout-ms N] -- COMMAND [ARGS...]
   script [--address IP:PORT] [--timeout-ms N] [--file FILE] [--keep-going]
   dump [--address IP:PORT] [--timeout-ms N] [--families LIST]
@@ -210,6 +212,18 @@ fn log(mut args: Arguments) -> Result<()> {
     service::operator::print_log(report, io::stdout().lock())
 }
 
+fn history(mut args: Arguments) -> Result<()> {
+    let connection = Connection::read(&mut args)?;
+    let options = HistoryOptions {
+        after: args.default("after", 0)?,
+        through: args.optional("through")?,
+        families: family_list(args.value("families")),
+        page: args.default("page", 64)?,
+    };
+    args.finish()?;
+    client::history(&mut connection.open()?, options, io::stdout().lock())
+}
+
 fn request(mut args: Arguments) -> Result<()> {
     let connection = Connection::read(&mut args)?;
     let words = std::mem::take(&mut args.tail);
@@ -286,6 +300,7 @@ fn run() -> Result<()> {
         Some("inspect") => inspect(Arguments::parse(args, &["deep"])?),
         Some("compare") => compare(Arguments::parse(args, &["require-prefix"])?),
         Some("log") => log(Arguments::parse(args, &[])?),
+        Some("history") => history(Arguments::parse(args, &[])?),
         Some("request") => request(Arguments::parse(args, &[])?),
         Some("script") => script(Arguments::parse(args, &["keep-going"])?),
         Some("dump") => dump(Arguments::parse(args, &["reverse"])?),

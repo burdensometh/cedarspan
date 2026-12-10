@@ -2,9 +2,11 @@ use cedarspan::batch::model::{Condition, Mutation, Request, Test};
 use cedarspan::batch::{Engine, Options};
 use cedarspan::family::range::{Direction, Range};
 use cedarspan::feed::Start;
+use cedarspan::recovery::control::{Control, Stage};
 use cedarspan::{Error, recovery};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -112,4 +114,84 @@ fn tombstones_ranges_pinned_views_and_condition_order() {
     assert_eq!(old.scan("a", &Range::default(), 8).unwrap().rows.len(), 3);
     assert_eq!(engine.view().get("a", &[0]).unwrap().unwrap().value, None);
     assert_eq!(engine.runs("a", 0, 4, true).unwrap().runs.len(), 1);
+}
+
+fn sequences(page: &cedarspan::batch::HistoryPage) -> Vec<u64> {
+    page.commits.iter().map(|commit| commit.seq).collect()
+}
+
+#[test]
+fn history_pages_hold_one_published_cutoff() {
+    let root = Temp::new();
+    let engine = Engine::open(root.store(), Options::default()).unwrap();
+    engine.create_family("a").unwrap();
+    engine.create_family("b").unwrap();
+    engine.commit(request("t1", vec![
+        mutation("a", b"k1", Some(b"1")),
+        mutation("b", b"k1", Some(b"1")),
+    ])).unwrap();
+    engine.commit(request("t2", vec![mutation("a", b"k2", Some(b"2"))])).unwrap();
+    engine.commit(request("t3", vec![mutation("b", b"k3", Some(b"3"))])).unwrap();
+
+    // The first page pins the cutoff at the currently published sequence.
+    let first = engine.history(0, None, &[], 2).unwrap();
+    assert_eq!((first.after, first.through, first.observed), (2, 3, 3));
+    assert!(first.more);
+    assert_eq!(sequences(&first), [1, 2]);
+
+    // A new commit, a segment roll and a family flush during the same run.
+    engine.commit(request("t4", vec![mutation("a", b"k4", Some(b"4"))])).unwrap();
+    engine.flush("a").unwrap();
+
+    // The pinned cutoff does not move and the newer commit stays out.
+    let second = engine.history(first.after, Some(first.through), &[], 2).unwrap();
+    assert_eq!((second.after, second.through, second.observed), (3, 3, 4));
+    assert!(!second.more);
+    assert_eq!(sequences(&second), [3]);
+
+    // A family selection returns complete cross-family batches.
+    let filtered = engine.history(0, Some(3), &["b".into()], 10).unwrap();
+    assert_eq!(sequences(&filtered), [1, 3]);
+    assert_eq!(filtered.commits[0].request.writes.len(), 2);
+    assert!(!filtered.more);
+
+    // A window pinned later observes the commit made after the first run.
+    let grown = engine.history(3, None, &[], 10).unwrap();
+    assert_eq!((grown.through, grown.observed), (4, 4));
+    assert_eq!(sequences(&grown), [4]);
+
+    assert!(matches!(engine.history(5, None, &[], 1), Err(Error::Invalid(_))));
+    assert!(matches!(engine.history(2, Some(1), &[], 1), Err(Error::Invalid(_))));
+    assert!(matches!(engine.history(0, None, &[], 0), Err(Error::Invalid(_))));
+    assert!(matches!(engine.history(0, None, &["nope".into()], 1), Err(Error::Missing(_))));
+}
+
+#[test]
+fn history_hides_commits_not_yet_published() {
+    let root = Temp::new();
+    let control = Control::new(None, Some("wal-sync:2".parse().unwrap())).unwrap();
+    let engine = Engine::open(root.store(), Options { control, ..Options::default() }).unwrap();
+    engine.create_family("a").unwrap();
+    engine.commit(request("t1", vec![mutation("a", b"k", Some(b"1"))])).unwrap();
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(|| {
+            engine.commit(request("t2", vec![mutation("a", b"k", Some(b"2"))]))
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while engine.control.paused_at() != Some(Stage::WalSync) {
+            assert!(Instant::now() < deadline, "commit did not pause at wal-sync");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The second batch is synced in the WAL but not yet published.
+        let page = engine.history(0, None, &[], 10).unwrap();
+        assert_eq!((page.through, page.observed), (1, 1));
+        assert_eq!(sequences(&page), [1]);
+        assert!(!page.more);
+        assert_eq!(engine.history(2, None, &[], 1).unwrap_err().code(), "INVALID");
+        engine.control.resume();
+        assert_eq!(pending.join().unwrap().unwrap().seq, 2);
+    });
+    let page = engine.history(0, None, &[], 10).unwrap();
+    assert_eq!((page.through, page.observed), (2, 2));
+    assert_eq!(sequences(&page), [1, 2]);
 }

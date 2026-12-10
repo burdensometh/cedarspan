@@ -49,6 +49,7 @@ Use a numeric sequence for `after`, or `LATEST` to start after the last commit p
 | `COMPACT family` | `COMPACT family_id through table_id retired_files bytes` |
 | `STATUS` | Header with last sequence, manifest generation, write state and recovery counts, followed by family records |
 | `WAL after limit` | `WAL more W:start:end:bytes ...` |
+| `HISTORY after through selection limit` | `HISTORY next cutoff observed more count transaction ...` |
 | `RUNS family after limit LIST/VERIFY` | `RUNS family_id generation frontier more verified_bytes T:number:min_seq:max_seq:rows:bytes:first:last ...` |
 | `CHECKPOINT directory_name` | `CHECKPOINT sequence files bytes` |
 | `AUTO STATUS/PAUSE/RESUME/RUN` | Scheduler state and recent work |
@@ -57,6 +58,8 @@ Use a numeric sequence for `after`, or `LATEST` to start after the last commit p
 | `PING` / `QUIT` | `PONG process_id` / `BYE` |
 
 A table ID of zero means the command created no physical table. In the WAL list, end sequence zero means the file contains no committed transactions. In `RUNS`, pagination belongs to the reported manifest generation. `VERIFY` captures published file handles at that generation and checks physical contents against the opened state. The scheduler can be enabled at startup. A zero compaction threshold disables routine compaction while still handling full run lists. A forced sweep uses the current policy thresholds. It does not flush idle families unconditionally.
+
+`HISTORY` pages the committed history of a running service for operational verification; it never alters store state. The window opens after `after` and closes at the inclusive cutoff `through`, which `*` pins to the sequence currently published to clients. The reply's `cutoff` is the effective bound: pass it back unchanged together with the returned `next` cursor so one verification run keeps a fixed window while new commits, segment rolls and family flushes continue. The `observed` field reports how far the service had actually published when the page was captured. Only batches already published to clients are listed, and the window never reaches past that boundary even if the WAL holds more on disk. The selection is `*` or a comma-separated family list; a batch matched by the selection is always complete, including mutations in other families. Transactions use comma-separated fields `sequence,token,conditions,operation,...` with only mutations included. A page may end early at a byte budget; continue at `next` while `more` is 1.
 
 The startup options `--crash-at stage[:count]` and `--pause-at stage[:count]` provide controlled exits or holds for database operators. The argument counts matching boundary occurrences. Controlled exits terminate the service with 86, without application-level cleanup. Available stages are `wal-partial` (exit only), `wal-prepare`, `wal-sync`, `table-ready`, `manifest-sync` and `feed-sync`. These are process boundaries. A physical power-loss guarantee also depends on the underlying filesystem and device honoring synchronization.
 

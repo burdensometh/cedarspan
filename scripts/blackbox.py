@@ -110,6 +110,13 @@ def poll(conn, sub, limit):
     return int(delivery), int(through), int(observed), commits
 
 
+def history_page(conn, after, through, selection, limit):
+    fields = conn.req(f"HISTORY {after} {through} {selection} {limit}")
+    tag, scanned, pinned, observed, more, count, *commits = fields
+    assert tag == "HISTORY" and int(count) == len(commits)
+    return int(scanned), int(pinned), int(observed), more, commits
+
+
 SEED = "BATCH s1 P:a:78:41 P:b:78:42"
 NEXT = "BATCH s2 P:a:78:43 P:b:78:44"
 
@@ -299,6 +306,71 @@ def verify_visibility(bin_path, root):
     print("public commit publication boundary, wakeup and bounded pinned views: OK", flush=True)
 
 
+def verify_history(bin_path, root):
+    db = root / "history"
+    with Server(bin_path, db, "--segment-bytes", "512") as srv:
+        with srv.connect() as conn, srv.connect() as auditor:
+            seed(conn)
+            assert conn.req(NEXT) == ["BATCH", "2", "0", "2"]
+            assert conn.req("BATCH t3 P:b:7a:46")[1] == "3"
+            # The first page pins the cutoff at the published sequence.
+            scanned, pinned, observed, more, txs = history_page(auditor, 0, "*", "a", 1)
+            assert (scanned, pinned, observed, more) == (1, 3, 3, "1")
+            assert txs == ["1,s1,0,P:a:78:41,P:b:78:42"]
+            # New commit, a family flush and WAL rolls while the run is open.
+            assert conn.req("BATCH t4 P:a:79:ff")[1] == "4"
+            conn.req("FLUSH b")
+            # The pinned cutoff keeps commit 4 out of this run's second page.
+            scanned, pinned, observed, more, txs = history_page(auditor, scanned, pinned, "a", 1)
+            assert (scanned, pinned, observed, more) == (3, 3, 4, "0")
+            assert txs == ["2,s2,0,P:a:78:43,P:b:78:44"]
+            # A family selection returns complete cross-family batches.
+            scanned, pinned, _, more, txs = history_page(auditor, 0, 3, "b", 8)
+            assert (scanned, more) == (3, "0")
+            assert txs == ["1,s1,0,P:a:78:41,P:b:78:42", "2,s2,0,P:a:78:43,P:b:78:44",
+                           "3,t3,0,P:b:7a:46"]
+            # Failed reads do not disturb the active store.
+            assert auditor.line("HISTORY 0 * nope 8").startswith("ERR MISSING ")
+            assert auditor.line("HISTORY 9 * * 8").startswith("ERR INVALID ")
+            assert conn.req("BATCH t5 P:b:7b:47")[1] == "5"
+        out = subprocess.check_output(
+            [bin_path, "history", "--address", f"{srv.address[0]}:{srv.address[1]}",
+             "--after", "0", "--through", "3", "--families", "a", "--page", "1"], text=True)
+        assert out == (
+            "WINDOW latest=5 scanned_through=1 more=1 commits=1\n"
+            "COMMIT 1 s1 0 2\n"
+            "OP 1 0 a 78 PUT 41\n"
+            "OP 1 1 b 78 PUT 42\n"
+            "WINDOW latest=5 scanned_through=3 more=0 commits=1\n"
+            "COMMIT 2 s2 0 2\n"
+            "OP 2 0 a 78 PUT 43\n"
+            "OP 2 1 b 78 PUT 44\n"
+        )
+    print("public online history pages hold one fixed cutoff: OK", flush=True)
+
+
+def verify_history_publication(bin_path, root):
+    db = root / "history-publication"
+    with Server(bin_path, db, "--pause-at", "wal-sync:2") as srv:
+        with srv.connect() as writer, srv.connect() as auditor:
+            writer.req("CREATE a")
+            writer.req("BATCH t1 P:a:78:41")
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(writer.req, "BATCH t2 P:a:78:42")
+                try:
+                    wait_paused(auditor, "wal-sync")
+                    # Synced in the WAL but not yet published: must not appear.
+                    scanned, pinned, observed, more, txs = history_page(auditor, 0, "*", "*", 8)
+                    assert (scanned, pinned, observed, more) == (1, 1, 1, "0")
+                    assert txs == ["1,t1,0,P:a:78:41"]
+                finally:
+                    auditor.req("RESUME")
+                assert future.result(timeout=8)[1] == "2"
+            _, pinned, observed, _, txs = history_page(auditor, 0, "*", "*", 8)
+            assert (pinned, observed) == (2, 2) and len(txs) == 2
+    print("public history hides batches not yet published: OK", flush=True)
+
+
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--bin", type=Path, required=True)
@@ -307,7 +379,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cedarspan-public-") as work:
         root = Path(work)
         for check in [verify_base, verify_wal, verify_tables, verify_overlap, verify_consumer,
-                      verify_worker, verify_visibility]:
+                      verify_worker, verify_visibility, verify_history, verify_history_publication]:
             check(executable, root)
 
 
