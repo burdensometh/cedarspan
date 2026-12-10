@@ -1,14 +1,17 @@
 use super::Client;
 use crate::recovery::Owner;
 use crate::service::wire;
+use crate::version::identity::{self, StoreId};
 use crate::version::{disk, validate_name};
-use crate::wal::codec::{Decoder, Encoder, envelope, open_envelope};
+use crate::wal::codec::{Encoder, envelope, open_envelope};
 use crate::{Error, Result, Seq};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MAGIC: [u8; 8] = *b"CEDOUT01";
 const BINDING: &str = "BINDING";
+const BINDING_VERSION: u8 = 2;
+const BINDING_LIMIT: usize = 4096;
 
 pub struct ConsumeOptions {
     pub subscription: String,
@@ -87,29 +90,66 @@ fn request(client: &mut Client, sub: &str, limit: usize) -> Result<Offered> {
     Ok(Offered { id, through, observed, transactions: commits.to_vec() })
 }
 
+fn fetch_store_id(client: &mut Client) -> Result<StoreId> {
+    let fields = client.expect("IDENTITY", "IDENTITY")?;
+    let [text] = fields.as_slice() else {
+        return Err(wire::remote_format("store identity"));
+    };
+    StoreId::from_hex(text).map_err(|_| wire::remote_format("store identity"))
+}
+
+fn encode_binding(source: &str, subscription: &str, store: &StoreId) -> Vec<u8> {
+    let mut out = Encoder::default();
+    out.u8(BINDING_VERSION);
+    out.string(source);
+    out.string(subscription);
+    out.bytes(store.as_bytes());
+    envelope(MAGIC, out.finish())
+}
+
+fn decode_binding(data: &[u8]) -> Result<(u8, String, String, StoreId)> {
+    let mut input = open_envelope(data, MAGIC)?;
+    let version = input.u8()?;
+    let source = input.string(48)?;
+    let subscription = input.string(48)?;
+    let store = identity::decode_field(&mut input)?;
+    input.end()?;
+    Ok((version, source, subscription, store))
+}
+
 struct Spool {
     root: PathBuf,
     _owner: Owner,
 }
 
 impl Spool {
-    fn bind(root: &Path, source: &str, subscription: &str) -> Result<Self> {
+    /// Opens (or creates) the durable spool directory and verifies that it is
+    /// bound to exactly the target store, source and subscription. The store
+    /// identity is the stable discriminator between independent libraries
+    /// that happen to reuse the same names and delivery numbers. A mismatch
+    /// is reported before the caller issues any POLL or ACK.
+    fn bind(root: &Path, source: &str, subscription: &str, store: &StoreId) -> Result<Self> {
         disk::ensure_dir(root)?;
         let owner = Owner::acquire(root, true)?;
         let path = root.join(BINDING);
-        let mut out = Encoder::default();
-        out.string(source);
-        out.string(subscription);
-        let bytes = envelope(MAGIC, out.finish());
-        match disk::read_file(&path, 4096) {
+        let bytes = encode_binding(source, subscription, store);
+        match disk::read_file(&path, BINDING_LIMIT) {
             Ok(existing) if existing == bytes => {}
             Ok(existing) => {
-                let mut input = open_envelope(&existing, MAGIC)?;
-                let associated_source = input.string(48)?;
-                let associated_sub = input.string(48)?;
-                input.end()?;
+                let association = match decode_binding(&existing) {
+                    Ok((version, old_source, old_sub, old_store)) => format!(
+                        "BINDING v{version} is associated with store {} (source {old_source}, \
+                         subscription {old_sub}); the connected target is store {} (source {source}, \
+                         subscription {subscription})",
+                        old_store.to_hex(),
+                        store.to_hex(),
+                    ),
+                    Err(_) => "BINDING is unreadable or from an incompatible format".to_owned(),
+                };
                 return Err(Error::Conflict(format!(
-                    "spool is associated with source {associated_source} and subscription {associated_sub}"
+                    "consume directory {} cannot be used for this target: {association}; \
+                     refusing to poll or acknowledge a delivery from another library",
+                    root.display(),
                 )));
             }
             Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -158,7 +198,11 @@ pub fn consume(client: &mut Client, options: ConsumeOptions, mut output: impl Wr
     {
         return Err(Error::Invalid("invalid consume settings".into()));
     }
-    let spool = Spool::bind(&options.out, &options.source, &options.subscription)?;
+    // Establish the target library's stable identity before touching the
+    // spool directory: this is what makes a reused directory fail closed when
+    // the client target was switched to a different store.
+    let store = fetch_store_id(client)?;
+    let spool = Spool::bind(&options.out, &options.source, &options.subscription, &store)?;
     for _ in 0..options.attempts {
         let offered = request(client, &options.subscription, options.page)?;
         if offered.id != 0 {

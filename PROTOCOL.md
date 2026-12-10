@@ -41,6 +41,16 @@ The token is an optional retry identity. Use `-` to omit it. Conditions run befo
 
 Use a numeric sequence for `after`, or `LATEST` to start after the last commit present at registration. The selection is `*` or a comma-separated list of family names. Transactions are complete and use comma-separated fields `sequence,token,operation,...` with only mutations included. The token is `-` when it was omitted. Delivery zero means an empty result. A filtered window can advance `through` beyond the last included commit. If it finds no matching commit within its bounded window, the server advances the cursor automatically. A newer `observed` sequence with zero delivery means the client can immediately poll again. A returned delivery stays pending until the correct identity is acknowledged. An old delivery cannot advance a newly created subscription with the same name.
 
+## Store identity and consumer directories
+
+| Request | Reply after OK |
+| --- | --- |
+| `IDENTITY` | `IDENTITY store_id` |
+
+`store_id` is 32 lowercase hex digits (16 random bytes). It is persisted in the store directory's `STOREID` file (`CEDIDN01` envelope with a version byte and the 16 identity bytes), created on first open. The identity is stable across process restarts and across changes to the listen address or port. Two independently created store directories have different identities even when they define identical families and reuse the same subscription names and delivery numbers. A `CHECKPOINT` copy carries the source store's identity because it is a snapshot of that same library.
+
+The built-in `consume` client fetches `IDENTITY` before its first `POLL` and records `source`, `subscription` and `store_id` in the `BINDING` envelope (`CEDOUT01`, binding format version 2) inside the `--out` directory. If an existing `BINDING` names a different store identity (or a different source or subscription), the client fails with `ERR CONFLICT`-style local `CONFLICT` output and sends no `POLL` or `ACK`; this prevents a reused spool directory from confirming a page of another library whose delivery numbers and payloads happen to match. Restarting the same store at another address presents the same identity and the existing directory continues from its persisted position. A delivery file is named `delivery-<20-digit-id>.log`; a retry with identical bytes leaves the single file in place, while different bytes for the same delivery identity are a corruption conflict.
+
 ## Maintenance
 
 | Request | Reply after OK |
@@ -63,6 +73,7 @@ The startup options `--crash-at stage[:count]` and `--pause-at stage[:count]` pr
 ## Files
 
 - `OWNER` is used for a nonblocking exclusive advisory lock.
+- `STOREID` uses a `CEDIDN01` envelope and holds the stable 16-byte identity of the directory.
 - `MANIFEST` contains stable family names and identifiers, per-family frontiers and table extents. It uses a `CEDVER01` envelope.
 - `tables/f<id>-<number>.sst` uses a `CEDSST01` envelope and strictly ordered keys.
 - `wal/<start>.wal` starts with `CEDLOG01`, little-endian start sequence and CRC32. Each frame starts with `CEDF`, a 32-bit size and a CRC32 of the payload. A commit record identifies its prepare by sequence and CRC32 and closes exactly one prepared batch.

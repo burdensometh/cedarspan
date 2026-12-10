@@ -81,6 +81,7 @@ impl Capture {
     pub fn new(root: &Path, manifest: &Manifest, segments: &[SegmentInfo], seq: Seq) -> Result<Self> {
         let mut files = Vec::new();
         files.push(CapturedFile::open(root, "MANIFEST")?);
+        files.push(CapturedFile::open(root, "STOREID")?);
         match CapturedFile::open(root, "SUBSCRIPTIONS") {
             Ok(file) => files.push(file),
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}

@@ -6,7 +6,7 @@ use crate::batch::model::Commit;
 use crate::family::table::Run;
 use crate::family::{Cell, Family, Rows};
 use crate::feed::{self, catalog::Catalog};
-use crate::version::{Manifest, disk, table_filename};
+use crate::version::{Manifest, StoreId, disk, table_filename};
 use crate::wal::{Inventory, SegmentInfo, Wal};
 use crate::{Error, FamilyId, Result, Seq};
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,6 +222,7 @@ fn reject_unowned_files(root: &Path) -> Result<()> {
 
 pub struct Opened {
     pub owner: Owner,
+    pub store_id: StoreId,
     pub manifest: Manifest,
     pub families: BTreeMap<FamilyId, Family>,
     pub catalog: Catalog,
@@ -250,6 +251,9 @@ pub fn open(root: &Path, budget: u64) -> Result<Opened> {
             manifest
         }
     };
+    // Stable identity of this directory; created after the owner lock and the
+    // initial manifest so the fresh-directory file allowlist stays valid.
+    let store_id = StoreId::load_or_create(root)?;
     let mut scanned = scan(root, manifest)?;
     let table_dir = root.join("tables");
     let orphans = table_orphans(&table_dir, &scanned.manifest)?;
@@ -259,6 +263,7 @@ pub fn open(root: &Path, budget: u64) -> Result<Opened> {
     restore(&mut scanned.families, &scanned.inventory.commits, &mut scanned.report);
     Ok(Opened {
         owner,
+        store_id,
         manifest: scanned.manifest,
         families: scanned.families,
         catalog: scanned.catalog,

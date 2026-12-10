@@ -1,7 +1,7 @@
 use super::{Cell, Rows};
 use crate::batch::model::{MAX_KEY, MAX_VALUE};
 use crate::version::{TableRef, disk, table_name};
-use crate::wal::codec::{Decoder, Encoder, envelope, open_envelope};
+use crate::wal::codec::{Encoder, envelope, open_envelope};
 use crate::{Error, FamilyId, Result};
 use std::path::Path;
 use std::fs::File;

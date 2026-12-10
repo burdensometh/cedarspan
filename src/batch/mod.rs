@@ -11,6 +11,7 @@ use crate::feed::Book;
 use crate::recovery::control::Control;
 use crate::recovery::{self, Owner, Report};
 use crate::version::Manifest;
+use crate::version::StoreId;
 use crate::wal::{self, SegmentInfo, Wal};
 use crate::{Error, FamilyId, Result, Seq};
 use std::collections::BTreeMap;
@@ -167,6 +168,7 @@ pub struct Status {
 pub struct Engine {
     root: PathBuf,
     _owner: Owner,
+    store_id: StoreId,
     state: RwLock<State>,
     writer: Mutex<Wal>,
     maintenance: Mutex<()>,
@@ -205,6 +207,7 @@ impl Engine {
         Ok(Self {
             root,
             _owner: opened.owner,
+            store_id: opened.store_id,
             visible: Mutex::new(state.latest()),
             advanced: Condvar::new(),
             state: RwLock::new(state),
@@ -276,6 +279,12 @@ impl Engine {
             (name.clone(), state.families[id].snapshot())
         }).collect();
         View { seq: state.latest(), families }
+    }
+
+    /// Stable identity of the owned store directory, unchanged by restarts
+    /// and by the listen address.
+    pub fn store_id(&self) -> StoreId {
+        self.store_id
     }
 
     pub fn wait_after(&self, after: Seq, timeout: Duration) -> Result<Seq> {

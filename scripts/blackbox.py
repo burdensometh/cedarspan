@@ -110,6 +110,22 @@ def poll(conn, sub, limit):
     return int(delivery), int(through), int(observed), commits
 
 
+def store_identity(conn):
+    fields = conn.req("IDENTITY")
+    assert fields[:1] == ["IDENTITY"] and len(fields) == 2
+    text = fields[1]
+    assert len(text) == 32 and all(c in "0123456789abcdef" for c in text)
+    return text
+
+
+def address_of(server):
+    return f"{server.address[0]}:{server.address[1]}"
+
+
+def delivery_files(spool):
+    return sorted(path.name for path in spool.glob("delivery-*.log"))
+
+
 SEED = "BATCH s1 P:a:78:41 P:b:78:42"
 NEXT = "BATCH s2 P:a:78:43 P:b:78:44"
 
@@ -251,6 +267,112 @@ def verify_consumer(bin_path, root):
     print("public consumer durable spool and lost confirmation reply: OK", flush=True)
 
 
+def verify_store_binding(bin_path, root):
+    # Two independent libraries reuse the same subscription name and delivery
+    # numbers and hold byte-identical first pages. The spool directory must be
+    # bound to the library's stable identity, not just the source/sub names.
+    lib_a = root / "binding-a"
+    lib_b = root / "binding-b"
+    spool = root / "binding-spool"
+    identities = {}
+    for label, db in (("a", lib_a), ("b", lib_b)):
+        with Server(bin_path, db) as srv, srv.connect() as conn:
+            seed(conn)
+            identities[label] = store_identity(conn)
+    id_a, id_b = identities["a"], identities["b"]
+    assert id_a != id_b
+
+    consume_args = [
+        bin_path, "consume", "--sub", "watch", "--source", "local", "--out", str(spool),
+    ]
+    first_page = "1,s1,P:a:78:41,P:b:78:42"
+    first_names = ["delivery-00000000000000000001.log"]
+
+    # Consume library A into the shared directory: one durable file, page acked.
+    with Server(bin_path, lib_a) as srv:
+        first = subprocess.run(
+            [*consume_args, "--address", address_of(srv)], capture_output=True, text=True,
+        )
+        assert first.returncode == 0, first.stderr
+        assert first.stdout.splitlines() == ["CONFIRMED 1 1 1", "IDLE 1"], first.stdout
+    assert delivery_files(spool) == first_names
+    assert first_page.encode() in (spool / first_names[0]).read_bytes()
+
+    # Switch the target to independent library B while reusing the old spool
+    # directory and the identical source/sub arguments. Even though B's page
+    # is the same bytes and has the same delivery number, the run must fail
+    # closed before POLL/ACK and must leave B's page pending.
+    with Server(bin_path, lib_b) as srv:
+        wrong = subprocess.run(
+            [*consume_args, "--address", address_of(srv)], capture_output=True, text=True,
+        )
+        assert wrong.returncode != 0
+        assert "CONFLICT" in wrong.stderr
+        assert id_a in wrong.stderr and id_b in wrong.stderr, wrong.stderr
+        assert delivery_files(spool) == first_names
+        with srv.connect() as conn:
+            assert store_identity(conn) == id_b
+            delivery, through, observed, entries = poll(conn, "watch", 1)
+            assert (delivery, through, observed) == (1, 1, 1)
+            assert entries == [first_page]
+            record = [item for item in conn.req("SUBS") if item.startswith("S:watch:")][0].split(":")
+            assert record[2:8] == ["0", "0", "1", "1", "1", "a"]
+
+    # Library A reopens at a different address (the harness picks an ephemeral
+    # port each start); the original directory still binds and continues reading.
+    with Server(bin_path, lib_a) as srv, srv.connect() as writer:
+        assert store_identity(writer) == id_a
+        assert writer.req(NEXT) == ["BATCH", "2", "0", "2"]
+        continued = subprocess.run(
+            [*consume_args, "--address", address_of(srv)], capture_output=True, text=True,
+        )
+        assert continued.returncode == 0, continued.stderr
+        assert continued.stdout.splitlines() == ["CONFIRMED 2 2 1", "IDLE 2"], continued.stdout
+    second_names = first_names + ["delivery-00000000000000000002.log"]
+    assert delivery_files(spool) == second_names
+
+    # A normal same-source retry at yet another address only observes the
+    # confirmed position: no new file and no progress regression.
+    with Server(bin_path, lib_a) as srv:
+        retry = subprocess.run(
+            [*consume_args, "--address", address_of(srv)], capture_output=True, text=True,
+        )
+        assert retry.returncode == 0, retry.stderr
+        assert retry.stdout.splitlines() == ["IDLE 2"], retry.stdout
+    assert delivery_files(spool) == second_names
+
+    # A lost confirmation reply at the feed boundary still yields exactly one
+    # file for the new delivery and the retry converges at the same position.
+    with Server(bin_path, lib_a, "--crash-at", "feed-sync:2") as crashed:
+        with crashed.connect() as writer:
+            assert writer.req("BATCH s3 P:a:78:50 P:b:78:51") == ["BATCH", "3", "0", "2"]
+        lost = subprocess.run(
+            [*consume_args, "--address", address_of(crashed)], capture_output=True, text=True,
+        )
+        assert lost.returncode != 0
+        crashed.check_exit()
+    third_names = second_names + ["delivery-00000000000000000003.log"]
+    assert delivery_files(spool) == third_names
+    with Server(bin_path, lib_a) as srv:
+        retry = subprocess.run(
+            [*consume_args, "--address", address_of(srv)], capture_output=True, text=True,
+        )
+        assert retry.returncode == 0, retry.stderr
+        assert retry.stdout.splitlines() == ["IDLE 3"], retry.stdout
+        with srv.connect() as conn:
+            assert store_identity(conn) == id_a
+            record = [item for item in conn.req("SUBS") if item.startswith("S:watch:")][0].split(":")
+            assert record[2:5] == ["3", "3", "0"]
+    assert delivery_files(spool) == third_names
+
+    # Library B was never confirmed through the borrowed directory.
+    with Server(bin_path, lib_b) as srv, srv.connect() as conn:
+        assert store_identity(conn) == id_b
+        delivery, through, _, entries = poll(conn, "watch", 1)
+        assert (delivery, through) == (1, 1) and entries == [first_page]
+    print("public store identity binding across libraries, address-stable continuation and retry dedup: OK", flush=True)
+
+
 def verify_worker(bin_path, root):
     db = root / "worker"
     with Server(bin_path, db, "--maintain", "--maintenance-ms", "60000", "--flush-above", "1") as srv:
@@ -307,7 +429,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cedarspan-public-") as work:
         root = Path(work)
         for check in [verify_base, verify_wal, verify_tables, verify_overlap, verify_consumer,
-                      verify_worker, verify_visibility]:
+                      verify_store_binding, verify_worker, verify_visibility]:
             check(executable, root)
 
 

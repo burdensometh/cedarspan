@@ -155,6 +155,7 @@ impl Session {
             Command::Quit => return Ok(("BYE".into(), true)),
             Command::Ping => format!("PONG {}", std::process::id()),
             Command::Help => format!("HELP {}", command::COMMANDS),
+            Command::Identity => format!("IDENTITY {}", engine.store_id().to_hex()),
             Command::Create(name) => format!("CREATE {}", engine.create_family(&name)?),
             Command::Batch(request) => {
                 let receipt = engine.commit(request)?;

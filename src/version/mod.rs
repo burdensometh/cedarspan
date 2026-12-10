@@ -1,4 +1,7 @@
 pub mod disk;
+pub mod identity;
+
+pub use identity::StoreId;
 
 use crate::wal::codec::{Decoder, Encoder, envelope, open_envelope};
 use crate::{Error, FamilyId, Result, Seq};
