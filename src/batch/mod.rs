@@ -1,6 +1,7 @@
 pub mod model;
 mod inventory;
 mod maintenance;
+mod retire;
 mod subscriptions;
 pub mod worker;
 
@@ -144,6 +145,8 @@ impl View {
 pub struct FamilyStatus {
     pub id: FamilyId,
     pub name: String,
+    pub retired: bool,
+    pub retired_at: Seq,
     pub frontier: Seq,
     pub active_rows: usize,
     pub active_bytes: usize,
@@ -189,7 +192,7 @@ impl Engine {
         }
         let root = recovery::canonical_root(root.as_ref())?;
         let opened = recovery::open(&root, options.segment_bytes)?;
-        let names = opened.manifest.families.values().map(|family| {
+        let names = opened.manifest.active().map(|family| {
             (family.name.clone(), family.id)
         }).collect();
         let segments = opened.wal.segments().to_vec();
@@ -299,6 +302,8 @@ impl Engine {
             FamilyStatus {
                 id: version.id,
                 name: version.name.clone(),
+                retired: version.retired,
+                retired_at: version.retired_at,
                 frontier: family.frontier,
                 active_rows: family.active.len(),
                 active_bytes: family.active_bytes,

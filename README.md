@@ -44,6 +44,15 @@ Each column family publishes a separate flush frontier and an ordered set of sor
 
 Opening an existing directory verifies file identity, checksums, matching WAL records and subscription positions. Recovery cuts an incomplete final transaction suffix and discards tables that the manifest never published. A complete frame with an invalid checksum or a missing published table makes opening fail. Replayed changes above a family's own frontier are added to that family. The recovery operation does not infer a global frontier from any one family.
 
+To decommission a family and immediately reuse its name for an empty family, retire the old generation and create a fresh one:
+
+```sh
+target/release/cedarspan request -- RETIRE samples
+target/release/cedarspan request -- CREATE samples
+```
+
+`RETIRE samples` returns the old family id. The retired identity, its sorted tables and the retained WAL history stay on disk: connections that already hold a `PIN` keep reading the old snapshot, and subscriptions created against the old family id keep receiving the old complete batches (including mutations in other families of the same transaction) and never follow the new generation. The following `CREATE samples` allocates a new, never-reused id for an empty family; new reads and writes by that name, and new subscriptions selecting the name, target only the new generation. The retirement is committed atomically with the manifest, so a process exit or power interruption at a retirement boundary (`--crash-at retire-manifest`, or the shared `manifest-sync` boundary) leaves the retirement in effect after reopening; the recreated family still cannot see the old data. `STATUS` reports live families as `F:` records and retained retired generations as `R:` records; `inspect --deep` reconstructs all generations and resolves recorded conditions across name reuse.
+
 Polling persists the pending delivery before returning its identifier. Repeated polls return that delivery, even if the client asks for a different limit. An acknowledgment persists the subscriber's position before the response. Confirmed commits do not reappear for that subscription after restart. A client that may disconnect after performing a local side effect should deduplicate by delivery identity. The built-in `consume` client writes one durable spool file per delivery identity before it acknowledges and verifies that a retry for that identifier has the same contents.
 
 ## Operations

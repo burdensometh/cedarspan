@@ -163,7 +163,10 @@ fn inspect(mut args: Arguments) -> Result<()> {
         info.generation, info.report.latest, info.report.tail_bytes, info.subscriptions, wire::flag(deep)
     )?;
     for family in info.families {
-        writeln!(out, "FAMILY {} {} {} {} {}", family.name, family.id, family.frontier, family.tables, family.table_bytes)?;
+        writeln!(out, "FAMILY {} {} {} {} {}{}",
+            family.name, family.id, family.frontier, family.tables, family.table_bytes,
+            if family.retired { format!(" RETIRED {}", family.retired_at) } else { String::new() }
+        )?;
     }
     for segment in info.report.segments {
         writeln!(out, "WAL {} {} {} {}", segment.start, segment.end.unwrap_or(0), segment.bytes, segment.safe_bytes)?;

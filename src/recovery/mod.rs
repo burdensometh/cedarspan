@@ -64,6 +64,8 @@ pub struct DiskFamily {
     pub frontier: Seq,
     pub tables: usize,
     pub table_bytes: u64,
+    pub retired: bool,
+    pub retired_at: Seq,
 }
 
 #[derive(Debug)]
@@ -287,6 +289,8 @@ pub fn inspect(root: &Path, deep: bool) -> Result<Inspection> {
         frontier: family.frontier,
         tables: family.tables.len(),
         table_bytes: family.tables.iter().map(|table| table.bytes).sum(),
+        retired: family.retired,
+        retired_at: family.retired_at,
     }).collect();
     Ok(Inspection {
         report: scanned.report,

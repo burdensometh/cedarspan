@@ -104,6 +104,11 @@ impl Queue {
         let mut candidates = Vec::new();
         let mut live = BTreeSet::new();
         for family in status.families {
+            // Retired generations are retained for old readers and subscriptions
+            // but are never scheduled for flush or compaction by name.
+            if family.retired {
+                continue;
+            }
             live.insert(family.name.clone());
             // A full run list is repaired before trying to flush this family.
             if family.tables >= crate::version::MAX_TABLES

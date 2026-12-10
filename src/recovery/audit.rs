@@ -33,14 +33,51 @@ fn lookup<'a>(contents: &'a Contents, id: FamilyId, key: &[u8]) -> Option<&'a Ce
     contents.get(&id).and_then(|family| family.get(key))
 }
 
-fn replay(history: &[Arc<Commit>], names: &BTreeMap<&str, FamilyId>) -> Result<(ReplayAudit, Contents)> {
+/// Resolves a family name recorded in a condition to the stable identity it was
+/// bound to at a given commit sequence. Retire-and-recreate lets one name have
+/// several generations; each retired generation's `retired_at` is the global
+/// commit boundary that ends its era.
+struct NameIndex {
+    generations: BTreeMap<String, Vec<Generation>>,
+}
+
+struct Generation {
+    id: FamilyId,
+    boundary: Seq,
+}
+
+impl NameIndex {
+    fn from_manifest(manifest: &Manifest) -> Self {
+        let mut generations: BTreeMap<String, Vec<Generation>> = BTreeMap::new();
+        // `Manifest.families` is keyed by id, so each vector is allocation ordered.
+        for family in manifest.families.values() {
+            generations.entry(family.name.clone()).or_default().push(Generation {
+                id: family.id,
+                boundary: if family.retired { family.retired_at } else { Seq::MAX },
+            });
+        }
+        Self { generations }
+    }
+
+    fn resolve(&self, name: &str, seq: Seq) -> Option<FamilyId> {
+        let generations = self.generations.get(name)?;
+        for generation in generations {
+            if seq <= generation.boundary {
+                return Some(generation.id);
+            }
+        }
+        generations.last().map(|generation| generation.id)
+    }
+}
+
+fn replay(history: &[Arc<Commit>], names: &NameIndex) -> Result<(ReplayAudit, Contents)> {
     let mut contents = Contents::new();
     let mut audit = ReplayAudit::default();
     for commit in history {
         for condition in &commit.request.checks {
-            let family = names.get(condition.family.as_str())
+            let family = names.resolve(&condition.family, commit.seq)
                 .ok_or_else(|| Error::Corrupt(format!("unknown condition family in commit {}", commit.seq)))?;
-            let cell = lookup(&contents, *family, &condition.key);
+            let cell = lookup(&contents, family, &condition.key);
             let valid = match &condition.test {
                 Test::Missing => cell.is_none_or(|cell| cell.value.is_none()),
                 Test::Value(expected) => cell.and_then(|cell| cell.value.as_ref()) == Some(expected),
@@ -70,11 +107,12 @@ fn replay(history: &[Arc<Commit>], names: &BTreeMap<&str, FamilyId>) -> Result<(
 }
 
 fn names(scanned: &Scanned) -> BTreeMap<&str, FamilyId> {
-    scanned.manifest.families.values().map(|family| (family.name.as_str(), family.id)).collect()
+    scanned.manifest.active().map(|family| (family.name.as_str(), family.id)).collect()
 }
 
 pub(super) fn verify_replay(scanned: &Scanned) -> Result<ReplayAudit> {
-    replay(&scanned.inventory.commits, &names(scanned)).map(|(audit, _)| audit)
+    let names = NameIndex::from_manifest(&scanned.manifest);
+    replay(&scanned.inventory.commits, &names).map(|(audit, _)| audit)
 }
 
 #[derive(Debug)]
@@ -266,8 +304,10 @@ pub fn compare(left: &Path, right: &Path) -> Result<Comparison> {
     super::inspect_projection(&right.families, &right.inventory.commits)?;
     let left_names = names(&left);
     let right_names = names(&right);
-    let (_, left_contents) = replay(&left.inventory.commits, &left_names)?;
-    let (_, right_contents) = replay(&right.inventory.commits, &right_names)?;
+    let left_index = NameIndex::from_manifest(&left.manifest);
+    let right_index = NameIndex::from_manifest(&right.manifest);
+    let (_, left_contents) = replay(&left.inventory.commits, &left_index)?;
+    let (_, right_contents) = replay(&right.inventory.commits, &right_index)?;
 
     let mut common_through = 0;
     let mut divergent = None;

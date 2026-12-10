@@ -13,6 +13,12 @@ pub enum Stage {
     TableReady,
     ManifestSync,
     FeedSync,
+    /// Retirement has published its manifest generation and switched the live
+    /// name binding; the command reply has not been sent yet.
+    Retire,
+    RetireManifest,
+    RetireSync,
+    RetireFamily,
 }
 
 impl fmt::Display for Stage {
@@ -24,6 +30,10 @@ impl fmt::Display for Stage {
             Self::TableReady => "table-ready",
             Self::ManifestSync => "manifest-sync",
             Self::FeedSync => "feed-sync",
+            Self::Retire => "retire",
+            Self::RetireManifest => "retire-manifest",
+            Self::RetireSync => "retire-sync",
+            Self::RetireFamily => "retire-family",
         })
     }
 }
@@ -32,13 +42,17 @@ impl FromStr for Stage {
     type Err = Error;
 
     fn from_str(name: &str) -> Result<Self> {
-        match name {
+        match name.to_ascii_lowercase().as_str() {
             "wal-partial" => Ok(Self::WalPartial),
             "wal-prepare" => Ok(Self::WalPrepare),
             "wal-sync" => Ok(Self::WalSync),
             "table-ready" => Ok(Self::TableReady),
             "manifest-sync" => Ok(Self::ManifestSync),
             "feed-sync" => Ok(Self::FeedSync),
+            "retire" | "retirement" | "decommission" => Ok(Self::Retire),
+            "retire-manifest" | "retire-commit" => Ok(Self::RetireManifest),
+            "retire-sync" => Ok(Self::RetireSync),
+            "retire-family" | "family-retire" | "drop-family" => Ok(Self::RetireFamily),
             _ => Err(Error::Invalid(format!("unknown storage boundary {name}"))),
         }
     }

@@ -72,11 +72,20 @@ fn status(engine: &Engine) -> String {
         status.recovery.covered, status.recovery.tail_bytes, status.recovery.removed_files
     );
     for family in status.families {
-        write!(out, " F:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-            family.name, family.id, family.frontier, family.active_rows, family.active_bytes,
-            family.frozen_rows, family.frozen_bytes, family.frozen_through.unwrap_or(0),
-            family.tables, family.table_bytes
-        ).unwrap();
+        if family.retired {
+            // Retired generations stay visible as identity records for operators
+            // and audits; the active namespace only carries the `F:` records.
+            write!(out, " R:{}:{}:{}:{}:{}:{}",
+                family.name, family.id, family.retired_at, family.frontier,
+                family.tables, family.table_bytes
+            ).unwrap();
+        } else {
+            write!(out, " F:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+                family.name, family.id, family.frontier, family.active_rows, family.active_bytes,
+                family.frozen_rows, family.frozen_bytes, family.frozen_through.unwrap_or(0),
+                family.tables, family.table_bytes
+            ).unwrap();
+        }
     }
     out
 }
@@ -156,6 +165,7 @@ impl Session {
             Command::Ping => format!("PONG {}", std::process::id()),
             Command::Help => format!("HELP {}", command::COMMANDS),
             Command::Create(name) => format!("CREATE {}", engine.create_family(&name)?),
+            Command::Retire(name) => format!("RETIRE {}", engine.retire_family(&name)?),
             Command::Batch(request) => {
                 let receipt = engine.commit(request)?;
                 format!("BATCH {} {} {}", receipt.seq, flag(receipt.duplicate), receipt.mutations)

@@ -76,6 +76,13 @@ pub struct FamilyVersion {
     pub name: String,
     pub frontier: Seq,
     pub tables: Vec<TableRef>,
+    /// A retired generation keeps its identity, tables and WAL history so pinned
+    /// views and subscriptions bound to its id can finish reading. The name is free
+    /// for a brand-new generation with a fresh id.
+    pub retired: bool,
+    /// Global commit sequence visible when the retirement was published. All
+    /// commits that referenced this generation by name are at or below it.
+    pub retired_at: Seq,
 }
 
 impl FamilyVersion {
@@ -87,6 +94,8 @@ impl FamilyVersion {
         for table in &self.tables {
             table.encode(out);
         }
+        out.u8(u8::from(self.retired));
+        out.u64(self.retired_at);
     }
 
     fn decode(input: &mut Decoder<'_>) -> Result<Self> {
@@ -108,7 +117,13 @@ impl FamilyVersion {
         if tables.windows(2).any(|w| w[0].number >= w[1].number || w[0].max_seq >= w[1].min_seq) {
             return Err(Error::Corrupt(format!("unsorted or overlapping run revisions for {name}")));
         }
-        Ok(Self { id, name, frontier, tables })
+        let retired = match input.u8()? {
+            0 => false,
+            1 => true,
+            _ => return Err(Error::Corrupt("invalid family retirement tag".into())),
+        };
+        let retired_at = input.u64()?;
+        Ok(Self { id, name, frontier, tables, retired, retired_at })
     }
 }
 
@@ -151,12 +166,15 @@ impl Manifest {
         }
         let count = input.count(MAX_FAMILIES)?;
         let mut families = BTreeMap::new();
-        let mut names = BTreeSet::new();
+        // Names are unique among live generations. A retired generation keeps its
+        // original name so its WAL records and subscriptions stay resolvable; a
+        // later generation may reuse that name with a fresh identity.
+        let mut active_names = BTreeSet::new();
         let mut table_numbers = BTreeSet::new();
         for _ in 0..count {
             let family = FamilyVersion::decode(&mut input)?;
-            if family.id >= next_family || !names.insert(family.name.clone()) {
-                return Err(Error::Corrupt("repeated family name or invalid family identity".into()));
+            if family.id >= next_family || (!family.retired && !active_names.insert(family.name.clone())) {
+                return Err(Error::Corrupt("repeated active family name or invalid family identity".into()));
             }
             for table in &family.tables {
                 if table.number >= next_table || !table_numbers.insert(table.number) {
@@ -197,7 +215,7 @@ impl Manifest {
         if !validate_name(name) {
             return Err(Error::Invalid("invalid family name".into()));
         }
-        if self.families.values().any(|family| family.name == name) {
+        if self.families.values().any(|family| !family.retired && family.name == name) {
             return Err(Error::Conflict(format!("family {name} already exists")));
         }
         if self.families.len() >= MAX_FAMILIES {
@@ -208,12 +226,43 @@ impl Manifest {
             name: name.to_owned(),
             frontier: 0,
             tables: Vec::new(),
+            retired: false,
+            retired_at: 0,
         };
         self.next_family = self.next_family.checked_add(1)
             .ok_or_else(|| Error::Limit("column family IDs exhausted".into()))?;
         self.bump()?;
         self.families.insert(family.id, family.clone());
         Ok(family)
+    }
+
+    /// Marks the live generation bound to `name` as retired. The record (with its
+    /// tables) is retained; the name becomes available for a fresh generation.
+    /// `at` is the durable commit boundary captured by the engine.
+    pub fn retire_family(&mut self, name: &str, at: Seq) -> Result<FamilyVersion> {
+        if !validate_name(name) {
+            return Err(Error::Invalid("invalid family name".into()));
+        }
+        let id = self.families.values()
+            .find(|family| !family.retired && family.name == name)
+            .map(|family| family.id)
+            .ok_or_else(|| Error::Missing(format!("no active column family {name}")))?;
+        let family = self.families.get_mut(&id).expect("family identity exists");
+        family.retired = true;
+        family.retired_at = at;
+        let retired = family.clone();
+        self.bump()?;
+        Ok(retired)
+    }
+
+    pub fn active(&self) -> impl Iterator<Item = &FamilyVersion> {
+        self.families.values().filter(|family| !family.retired)
+    }
+
+    pub fn active_id(&self, name: &str) -> Option<FamilyId> {
+        self.families.values()
+            .find(|family| !family.retired && family.name == name)
+            .map(|family| family.id)
     }
 
     pub fn allocate_table(&mut self) -> Result<u64> {

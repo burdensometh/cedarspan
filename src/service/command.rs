@@ -29,6 +29,7 @@ pub enum Command {
     Quit,
     Help,
     Create(String),
+    Retire(String),
     Batch(Request),
     Pin,
     Unpin,
@@ -53,7 +54,7 @@ pub enum Command {
     Auto(automation::Command),
 }
 
-pub const COMMANDS: &str = "PING QUIT HELP CREATE BATCH PIN UNPIN FAMILIES GET MULTIGET SCAN FLUSH COMPACT STATUS WAL RUNS WAIT SUBSCRIBE UNSUBSCRIBE POLL ACK SUBS CONTROL RESUME CHECKPOINT AUTO";
+pub const COMMANDS: &str = "PING QUIT HELP CREATE RETIRE DROP BATCH PIN UNPIN FAMILIES GET MULTIGET SCAN FLUSH COMPACT STATUS WAL RUNS WAIT SUBSCRIBE UNSUBSCRIBE POLL ACK SUBS CONTROL RESUME CHECKPOINT AUTO";
 
 fn target(field: &str) -> Result<Target> {
     let (family, key) = field.split_once(':')
@@ -152,6 +153,7 @@ pub fn parse(line: &str) -> Result<Command> {
         ["QUIT"] => Ok(Command::Quit),
         ["HELP"] => Ok(Command::Help),
         ["CREATE", family] => Ok(Command::Create(name(family)?)),
+        ["RETIRE", family] | ["DROP", family] => Ok(Command::Retire(name(family)?)),
         ["BATCH", token, rest @ ..] => parse_batch(token, rest),
         ["PIN"] => Ok(Command::Pin),
         ["UNPIN"] => Ok(Command::Unpin),
