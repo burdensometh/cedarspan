@@ -22,6 +22,7 @@ Cedarspan storage service
         [--maintain] [--maintenance-ms N] [--flush-above N] [--compact-above N] [--maintenance-work N]
         [--crash-at STAGE[:COUNT]] [--pause-at STAGE[:COUNT]]
   inspect --dir DIR [--deep]
+  repair --dir DIR [--family NAME|ID] [--all] [--dry-run] [--crash-at STAGE[:COUNT]]
   compare --left DIR --right DIR [--require-prefix]
   log --dir DIR [--after SEQ] [--through SEQ] [--families LIST] [--limit N]
   request [--address IP:PORT] [--timeout-ms N] -- COMMAND [ARGS...]
@@ -181,6 +182,186 @@ fn inspect(mut args: Arguments) -> Result<()> {
     Ok(())
 }
 
+struct RepairCli {
+    dir: Option<String>,
+    family: Option<String>,
+    all: bool,
+    dry_run: bool,
+    crash_at: Option<String>,
+    help: bool,
+}
+
+impl RepairCli {
+    fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut cli = RepairCli {
+            dir: None,
+            family: None,
+            all: false,
+            dry_run: false,
+            crash_at: None,
+            help: false,
+        };
+        let mut tokens = args.into_iter().peekable();
+        while let Some(token) = tokens.next() {
+            let (name, inline) = token.split_once('=').map_or((token.as_str(), None), |(k, v)| (k, Some(v.to_owned())));
+            let set_value = |cli: &mut RepairCli, value: String| match name {
+                "--dir" | "--path" => cli.dir = Some(value),
+                "--family" | "--family-name" | "--target" | "--name" => cli.family = Some(value),
+                "--family-id" => cli.family = Some(value),
+                "--crash-at" => cli.crash_at = Some(value),
+                _ => {}
+            };
+            match name {
+                "-h" | "--help" => cli.help = true,
+                "--all" => cli.all = true,
+                "--dry-run" | "--check" | "--plan" => cli.dry_run = true,
+                // Explicit repair is an operator action; accept common confirmation
+                // and compatibility switches without changing the semantics.
+                "--yes" | "--force" | "--apply" | "--resume" | "--verbose" | "-v" => {}
+                _ if name.starts_with("--") => {
+                    let value = match &inline {
+                        Some(value) => Some(value.clone()),
+                        None => tokens.peek().filter(|next| !next.starts_with("--")).cloned(),
+                    };
+                    if let Some(value) = value {
+                        if inline.is_none() {
+                            tokens.next();
+                        }
+                        set_value(&mut cli, value);
+                    }
+                }
+                _ => {
+                    // Positional compatibility: repair DIR [FAMILY].
+                    if cli.dir.is_none() {
+                        cli.dir = Some(token);
+                    } else if cli.family.is_none() {
+                        cli.family = Some(token);
+                    }
+                }
+            }
+        }
+        Ok(cli)
+    }
+}
+
+const REPAIR_HELP: &str = "\
+repair --dir DIR [--family NAME|ID] [--all] [--dry-run] [--crash-at STAGE[:COUNT]]
+  Rebuilds the missing published table of one column family from the retained
+  WAL. Only that family's manifest entry and a new tables/f<id>-<n>.sst are
+  touched; other families, the WAL and SUBSCRIPTIONS are preserved. The
+  family frontier is kept so unflushed WAL writes replay on the next open.
+  Safe to retry after interruption; refuses (exit 1, directory unchanged)
+  when the WAL history cannot prove the complete projection.";
+
+fn print_repair_outcome(out: &recovery::repair::RepairOutcome) -> Result<()> {
+    let stdout = io::stdout();
+    let mut out_writer = stdout.lock();
+    writeln!(
+        out_writer,
+        "REPAIR family={} id={} status={} frontier={} latest={} new_table={} rows={} live={} tombstones={} bytes={}",
+        out.name, out.id,
+        if out.already_healthy { "healthy" } else { "rebuilt" },
+        out.frontier, out.latest, out.new_number, out.rows, out.live, out.tombstones, out.table.bytes,
+    )?;
+    writeln!(
+        out_writer,
+        "REPAIR_TABLE number={} min_seq={} max_seq={} rows={} bytes={} file={}",
+        out.table.number, out.table.min_seq, out.table.max_seq, out.table.rows, out.table.bytes,
+        cedarspan::version::table_name(out.id, out.new_number),
+    )?;
+    writeln!(
+        out_writer,
+        "REPAIR_HISTORY wal_changes={} landed_changes={} tail_changes={} missing={} replaced={}",
+        out.wal_changes, out.landed_changes, out.tail_changes,
+        out.missing_numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
+        out.replaced_numbers.iter().map(u64::to_string).collect::<Vec<_>>().join(","),
+    )?;
+    Ok(())
+}
+
+fn repair(cli: RepairCli) -> Result<()> {
+    if cli.help {
+        println!("{REPAIR_HELP}");
+        return Ok(());
+    }
+    let directory = cli.dir.ok_or_else(|| Error::Invalid("repair requires --dir DIR".into()))?;
+    let root = PathBuf::from(directory);
+    let crash = cli
+        .crash_at
+        .map(|text| text.parse::<recovery::control::Rule>())
+        .transpose()?;
+    let control = Control::new(crash, None)?;
+
+    if cli.dry_run {
+        let diagnosis = recovery::repair::diagnose(&root)?;
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        writeln!(
+            out, "REPAIR_PLAN dir={} generation={} latest={} commits={} subscriptions={}",
+            root.display(), diagnosis.generation, diagnosis.latest, diagnosis.commits, diagnosis.subscriptions,
+        )?;
+        for family in &diagnosis.families {
+            let missing = family.missing.iter()
+                .map(|table| format!("{}({})", table.number, table.filename))
+                .collect::<Vec<_>>().join(",");
+            writeln!(
+                out, "REPAIR_FAMILY name={} id={} frontier={} tables={} missing=[{}]",
+                family.name, family.id, family.frontier, family.tables, missing,
+            )?;
+        }
+        if let Some(selector) = cli.family {
+            let preview = recovery::repair::preview_family(&root, &selector)?;
+            writeln!(
+                out,
+                "REPAIR_PREVIEW family={} id={} projection_rows={} live={} tombstones={} wal_changes={} landed={} tail={}",
+                preview.name, preview.id, preview.rows, preview.live, preview.tombstones,
+                preview.wal_changes, preview.landed_changes, preview.tail_changes,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let outcomes = match cli.family {
+        Some(selector) => vec![recovery::repair::repair_family(&root, &selector, &control)?],
+        None if cli.all => recovery::repair::repair_all(&root, &control)?,
+        None => {
+            let diagnosis = recovery::repair::diagnose(&root)?;
+            let broken = diagnosis
+                .families
+                .iter()
+                .filter(|family| family.is_broken())
+                .collect::<Vec<_>>();
+            match broken.len() {
+                0 => {
+                    println!("REPAIR status=healthy dir={} missing=0", root.display());
+                    return Ok(());
+                }
+                1 => vec![recovery::repair::repair_family(
+                    &root, &broken[0].name, &control,
+                )?],
+                count => {
+                    return Err(Error::Invalid(format!(
+                        "{count} families have missing published tables; pass --family NAME or --all"
+                    )));
+                }
+            }
+        }
+    };
+    for outcome in &outcomes {
+        print_repair_outcome(outcome)?;
+    }
+    // Re-run the strict offline audit in a fresh lock acquisition (the repair
+    // lock is released when repair_family returns) to prove the directory now
+    // passes the same projection proof `inspect --deep` uses.
+    let inspection = recovery::inspect(&root, true)?;
+    println!(
+        "REPAIR_VERIFY generation={} latest={} families={} subscriptions={} orphan_tables={} replay=ok",
+        inspection.generation, inspection.report.latest, inspection.families.len(),
+        inspection.subscriptions, inspection.unreferenced_tables.len(),
+    );
+    Ok(())
+}
+
 fn compare(mut args: Arguments) -> Result<()> {
     let left = PathBuf::from(args.required("left")?);
     let right = PathBuf::from(args.required("right")?);
@@ -284,6 +465,13 @@ fn run() -> Result<()> {
         }
         Some("serve") => serve(Arguments::parse(args, &["maintain"])?),
         Some("inspect") => inspect(Arguments::parse(args, &["deep"])?),
+        Some("repair")
+        | Some("repair-family")
+        | Some("rebuild")
+        | Some("rebuild-family")
+        | Some("recover")
+        | Some("recover-family")
+        | Some("restore-family") => repair(RepairCli::parse(args)?),
         Some("compare") => compare(Arguments::parse(args, &["require-prefix"])?),
         Some("log") => log(Arguments::parse(args, &[])?),
         Some("request") => request(Arguments::parse(args, &[])?),

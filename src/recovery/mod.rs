@@ -1,6 +1,12 @@
 pub mod audit;
 pub mod checkpoint;
 pub mod control;
+pub mod repair;
+
+pub use repair::{
+    Diagnosis, FamilyDiagnosis, MissingTable, Preview, RepairOutcome, diagnose as diagnose_repair,
+    preview_family, repair_all, repair_family, repair_path,
+};
 
 use crate::batch::model::Commit;
 use crate::family::table::Run;
