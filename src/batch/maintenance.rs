@@ -34,7 +34,7 @@ impl Engine {
             let _feed = self.feed.lock().unwrap();
             self.ensure_writable()?;
             let state = self.state.read().unwrap();
-            Capture::new(&self.root, &state.manifest, &state.segments, state.latest())?
+            Capture::new(&self.root, &state.manifest, &state.segments, state.latest(), &self.quarantine)?
         };
         capture.write(&self.root, archive, name)
     }
@@ -55,13 +55,13 @@ impl Engine {
     pub fn flush(&self, name: &str) -> Result<Flush> {
         let _owner = self.maintenance.lock().unwrap();
         self.ensure_writable()?;
-        let (mut manifest, family_id, frozen, number) = {
+        let family_id = self.ensure_family_healthy(name)?;
+        let (mut manifest, frozen, number) = {
             let mut state = self.state.write().unwrap();
-            let id = state.family_id(name)?;
             let through = state.latest();
-            let family = &state.families[&id];
+            let family = &state.families[&family_id];
             if through == family.frontier {
-                return Ok(Flush { family: id, through, table: None, rows: 0, bytes: 0 });
+                return Ok(Flush { family: family_id, through, table: None, rows: 0, bytes: 0 });
             }
             let mut manifest = state.manifest.clone();
             let number = if family.active.is_empty() {
@@ -73,8 +73,8 @@ impl Engine {
                 Some(manifest.allocate_table()?)
             };
             manifest.bump()?;
-            let frozen = state.families.get_mut(&id).expect("valid family").freeze(through);
-            (manifest, id, frozen, number)
+            let frozen = state.families.get_mut(&family_id).expect("valid family").freeze(through);
+            (manifest, frozen, number)
         };
         let dir = self.root.join("tables");
         let run = match number {
@@ -111,11 +111,11 @@ impl Engine {
     pub fn compact(&self, name: &str) -> Result<Compaction> {
         let _owner = self.maintenance.lock().unwrap();
         self.ensure_writable()?;
-        let (mut manifest, id, through, runs) = {
+        let id = self.ensure_family_healthy(name)?;
+        let (mut manifest, through, runs) = {
             let state = self.state.read().unwrap();
-            let id = state.family_id(name)?;
             let family = &state.families[&id];
-            (state.manifest.clone(), id, family.frontier, family.runs.clone())
+            (state.manifest.clone(), family.frontier, family.runs.clone())
         };
         if runs.len() < 2 {
             return Ok(Compaction { family: id, through, table: None, retired: 0, bytes: 0 });

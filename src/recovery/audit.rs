@@ -1,4 +1,4 @@
-use super::{Owner, Scanned, scan};
+use super::{Owner, Quarantine, Scanned, scan};
 use crate::batch::model::{Commit, Test};
 use crate::family::{Cell, Rows};
 use crate::feed::catalog::Subscriber;
@@ -14,7 +14,8 @@ pub const MAX_AUDIT_PAGE: usize = 256;
 fn read(root: &Path) -> Result<Scanned> {
     let manifest = Manifest::load(root)?
         .ok_or_else(|| Error::Missing("storage manifest does not exist".into()))?;
-    scan(root, manifest)
+    let quarantine = Quarantine::from_map(super::quarantine::Marker::load(root)?);
+    scan(root, manifest, &quarantine)
 }
 
 #[derive(Debug, Default)]
@@ -262,8 +263,8 @@ pub fn compare(left: &Path, right: &Path) -> Result<Comparison> {
     let _right = Owner::acquire(&right, false)?;
     let left = read(&left)?;
     let right = read(&right)?;
-    super::inspect_projection(&left.families, &left.inventory.commits)?;
-    super::inspect_projection(&right.families, &right.inventory.commits)?;
+    super::inspect_projection(&left.families, &left.inventory.commits, &left.quarantine)?;
+    super::inspect_projection(&right.families, &right.inventory.commits, &right.quarantine)?;
     let left_names = names(&left);
     let right_names = names(&right);
     let (_, left_contents) = replay(&left.inventory.commits, &left_names)?;

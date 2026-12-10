@@ -59,6 +59,13 @@ impl InventoryCapture {
     }
 }
 
+/// A problem with a published file means the family can no longer be served
+/// safely. Such failures quarantine the affected family instead of merely
+/// returning an error to the caller.
+fn is_published_file_failure(error: &Error) -> bool {
+    matches!(error, Error::Io(_) | Error::Corrupt(_))
+}
+
 impl Engine {
     fn capture_inventory(&self, name: &str, after: u64, limit: usize, verify: bool) -> Result<InventoryCapture> {
         if !(1..=MAX_RUN_PAGE).contains(&limit) {
@@ -67,6 +74,11 @@ impl Engine {
         let _maintenance = verify.then(|| self.maintenance.lock().unwrap());
         let state = self.state.read().unwrap();
         let id = state.family_id(name)?;
+        if let Some(reason) = self.quarantine.reason(id) {
+            return Err(Error::Quarantined(format!(
+                "column family {} is quarantined: {reason}", state.manifest.families[&id].name
+            )));
+        }
         let family = &state.families[&id];
         let start = family.runs.partition_point(|run| run.descriptor.number <= after);
         let end = (start + limit).min(family.runs.len());
@@ -98,6 +110,28 @@ impl Engine {
     }
 
     pub fn runs(&self, name: &str, after: u64, limit: usize, verify: bool) -> Result<InventoryPage> {
-        self.capture_inventory(name, after, limit, verify)?.finish()
+        let capture = match self.capture_inventory(name, after, limit, verify) {
+            Err(error) if verify && is_published_file_failure(&error) => {
+                let id = {
+                    let state = self.state.read().unwrap();
+                    state.family_id(name).ok()
+                };
+                if let Some(id) = id {
+                    // Persist the quarantine; if even that fails, the engine
+                    // arms its global write stop and returns the marker error.
+                    self.quarantine_family(id, &error.to_string())?;
+                }
+                return Err(error);
+            }
+            other => other?,
+        };
+        let family = capture.family;
+        match capture.finish() {
+            Err(error) if verify && is_published_file_failure(&error) => {
+                self.quarantine_family(family, &error.to_string())?;
+                Err(error)
+            }
+            other => other,
+        }
     }
 }

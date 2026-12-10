@@ -163,7 +163,15 @@ fn inspect(mut args: Arguments) -> Result<()> {
         info.generation, info.report.latest, info.report.tail_bytes, info.subscriptions, wire::flag(deep)
     )?;
     for family in info.families {
-        writeln!(out, "FAMILY {} {} {} {} {}", family.name, family.id, family.frontier, family.tables, family.table_bytes)?;
+        writeln!(out, "FAMILY {} {} {} {} {} quarantined={}",
+            family.name, family.id, family.frontier, family.tables, family.table_bytes,
+            wire::flag(family.quarantined.is_some()))?;
+        if let Some(reason) = family.quarantined {
+            let safe: String = reason.chars().map(|c| {
+                if c.is_ascii_graphic() { c } else { '_' }
+            }).collect();
+            writeln!(out, "QUARANTINE {} {}", family.name, safe)?;
+        }
     }
     for segment in info.report.segments {
         writeln!(out, "WAL {} {} {} {}", segment.start, segment.end.unwrap_or(0), segment.bytes, segment.safe_bytes)?;

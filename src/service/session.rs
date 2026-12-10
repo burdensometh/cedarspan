@@ -72,10 +72,10 @@ fn status(engine: &Engine) -> String {
         status.recovery.covered, status.recovery.tail_bytes, status.recovery.removed_files
     );
     for family in status.families {
-        write!(out, " F:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+        write!(out, " F:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
             family.name, family.id, family.frontier, family.active_rows, family.active_bytes,
             family.frozen_rows, family.frozen_bytes, family.frozen_through.unwrap_or(0),
-            family.tables, family.table_bytes
+            family.tables, family.table_bytes, family.quarantined.is_some() as u8
         ).unwrap();
     }
     out

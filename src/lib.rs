@@ -23,6 +23,7 @@ pub enum Error {
     Busy(String),
     Limit(String),
     Stopped,
+    Quarantined(String),
 }
 
 impl Error {
@@ -36,6 +37,7 @@ impl Error {
             Self::Busy(_) => "BUSY",
             Self::Limit(_) => "LIMIT",
             Self::Stopped => "STOPPED",
+            Self::Quarantined(_) => "QUARANTINED",
         }
     }
 }
@@ -49,7 +51,8 @@ impl fmt::Display for Error {
             | Self::Conflict(message)
             | Self::Missing(message)
             | Self::Busy(message)
-            | Self::Limit(message) => f.write_str(message),
+            | Self::Limit(message)
+            | Self::Quarantined(message) => f.write_str(message),
             Self::Stopped => f.write_str("storage writes are disabled after a persistence error"),
         }
     }

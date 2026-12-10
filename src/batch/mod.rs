@@ -9,6 +9,7 @@ use crate::family::range::{Page, Range};
 use crate::family::{Cell, Family, FamilyView, Rows};
 use crate::feed::Book;
 use crate::recovery::control::Control;
+use crate::recovery::quarantine::Quarantine;
 use crate::recovery::{self, Owner, Report};
 use crate::version::Manifest;
 use crate::wal::{self, SegmentInfo, Wal};
@@ -59,6 +60,29 @@ impl State {
 
     fn family_id(&self, name: &str) -> Result<FamilyId> {
         self.names.get(name).copied().ok_or_else(|| Error::Missing(format!("no column family {name}")))
+    }
+
+    fn family_name(&self, id: FamilyId) -> &str {
+        &self.manifest.families[&id].name
+    }
+
+    /// Rejects any batch that touches a quarantined family. The check runs
+    /// before any state is staged so a mixed-family batch cannot modify a
+    /// healthy family when one of its families is unsafe.
+    fn ensure_request_healthy(&self, request: &Request, quarantine: &Quarantine) -> Result<()> {
+        let mut referenced: Vec<FamilyId> = Vec::new();
+        for condition in &request.checks {
+            referenced.push(self.family_id(&condition.family)?);
+        }
+        for write in &request.writes {
+            referenced.push(self.family_id(&write.family)?);
+        }
+        if let Some(id) = quarantine.contains_any(&referenced) {
+            return Err(Error::Quarantined(format!(
+                "column family {} is quarantined and cannot serve this batch", self.family_name(id)
+            )));
+        }
+        Ok(())
     }
 
     fn commit_for(&self, request: Request, active_limit: usize) -> Result<Staged> {
@@ -117,6 +141,8 @@ struct Staged {
 pub struct View {
     pub seq: Seq,
     families: BTreeMap<String, FamilyView>,
+    ids: BTreeMap<String, FamilyId>,
+    quarantine: Quarantine,
 }
 
 impl View {
@@ -124,14 +150,30 @@ impl View {
         self.families.get(name).ok_or_else(|| Error::Missing(format!("no column family {name} in view")))
     }
 
+    /// Fails closed for a quarantined family, even on a view pinned before
+    /// the quarantine happened: the quarantine state is shared live rather
+    /// than copied into the snapshot.
+    fn ensure_family_readable(&self, family: &str) -> Result<()> {
+        if let Some(id) = self.ids.get(family).copied() {
+            if let Some(reason) = self.quarantine.reason(id) {
+                return Err(Error::Quarantined(format!(
+                    "column family {family} is quarantined: {reason}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn get(&self, family: &str, key: &[u8]) -> Result<Option<Cell>> {
         if key.len() > MAX_KEY {
             return Err(Error::Limit("key too long".into()));
         }
+        self.ensure_family_readable(family)?;
         Ok(self.family(family)?.get(key))
     }
 
     pub fn scan(&self, family: &str, range: &Range, limit: usize) -> Result<Page> {
+        self.ensure_family_readable(family)?;
         self.family(family)?.scan(range, limit)
     }
 
@@ -152,6 +194,7 @@ pub struct FamilyStatus {
     pub frozen_through: Option<Seq>,
     pub tables: usize,
     pub table_bytes: u64,
+    pub quarantined: Option<String>,
 }
 
 #[derive(Debug)]
@@ -177,6 +220,7 @@ pub struct Engine {
     active_limit: usize,
     report: Report,
     pub control: Control,
+    quarantine: Quarantine,
 }
 
 impl Engine {
@@ -193,6 +237,7 @@ impl Engine {
             (family.name.clone(), family.id)
         }).collect();
         let segments = opened.wal.segments().to_vec();
+        let quarantine = opened.quarantine.clone();
         let state = State {
             manifest: opened.manifest,
             names,
@@ -215,6 +260,7 @@ impl Engine {
             active_limit: options.active_bytes,
             report: opened.report,
             control: options.control,
+            quarantine,
         })
     }
 
@@ -234,12 +280,51 @@ impl Engine {
         result
     }
 
+    /// Marks a family quarantined and makes the decision durable. The
+    /// in-memory state is updated first so the family stops serving even if
+    /// the marker cannot be written; in that case the global write stop is
+    /// armed as a fail-safe and the marker's persistence error is returned.
+    pub(crate) fn quarantine_family(&self, family: FamilyId, reason: &str) -> Result<()> {
+        if !self.quarantine.mark(family, reason) {
+            return Ok(());
+        }
+        if let Err(error) = recovery::quarantine::Marker::save(&self.root, &self.quarantine.snapshot()) {
+            self.stop_writes.store(true, Ordering::Release);
+            self.advanced.notify_all();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Read-side guard used by maintenance and inventory entry points.
+    pub(crate) fn ensure_family_healthy(&self, name: &str) -> Result<FamilyId> {
+        let (id, family_name) = {
+            let state = self.state.read().unwrap();
+            let id = state.family_id(name)?;
+            (id, state.manifest.families[&id].name.clone())
+        };
+        if let Some(reason) = self.quarantine.reason(id) {
+            return Err(Error::Quarantined(format!(
+                "column family {family_name} is quarantined: {reason}"
+            )));
+        }
+        Ok(id)
+    }
+
+    pub fn quarantined(&self) -> Vec<(FamilyId, String)> {
+        self.quarantine.snapshot().into_iter().collect()
+    }
+
     pub fn commit(&self, request: Request) -> Result<Receipt> {
         request.validate()?;
         let mut writer = self.writer.lock().unwrap();
         self.ensure_writable()?;
         let staged = {
             let state = self.state.read().unwrap();
+            // The quarantine gate runs before duplicate handling and before
+            // any staging: a batch touching a failed family is rejected in
+            // full, so a healthy family in the same batch is never modified.
+            state.ensure_request_healthy(&request, &self.quarantine)?;
             if let Some(existing) = request.token.as_ref().and_then(|token| state.requests.get(token)) {
                 if existing.request != request {
                     return Err(Error::Conflict("request token was used with a different batch".into()));
@@ -275,7 +360,8 @@ impl Engine {
         let families = state.names.iter().map(|(name, id)| {
             (name.clone(), state.families[id].snapshot())
         }).collect();
-        View { seq: state.latest(), families }
+        let ids = state.names.iter().map(|(name, id)| (name.clone(), *id)).collect();
+        View { seq: state.latest(), families, ids, quarantine: self.quarantine.clone() }
     }
 
     pub fn wait_after(&self, after: Seq, timeout: Duration) -> Result<Seq> {
@@ -307,6 +393,7 @@ impl Engine {
                 frozen_through: family.frozen.as_ref().map(|frozen| frozen.through),
                 tables: version.tables.len(),
                 table_bytes: version.tables.iter().map(|table| table.bytes).sum(),
+                quarantined: self.quarantine.reason(version.id),
             }
         }).collect();
         Status {

@@ -78,7 +78,13 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn new(root: &Path, manifest: &Manifest, segments: &[SegmentInfo], seq: Seq) -> Result<Self> {
+    pub fn new(
+        root: &Path,
+        manifest: &Manifest,
+        segments: &[SegmentInfo],
+        seq: Seq,
+        quarantine: &crate::recovery::quarantine::Quarantine,
+    ) -> Result<Self> {
         let mut files = Vec::new();
         files.push(CapturedFile::open(root, "MANIFEST")?);
         match CapturedFile::open(root, "SUBSCRIPTIONS") {
@@ -86,8 +92,21 @@ impl Capture {
             Err(Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        for name in manifest.files() {
-            files.push(CapturedFile::open(root, Path::new("tables").join(name))?);
+        let quarantined = quarantine.ids();
+        for descriptor_file in manifest.files() {
+            // Tables belonging to quarantined families may be missing or
+            // invalid; never block a checkpoint of the healthy families.
+            let family = descriptor_file
+                .strip_prefix('f')
+                .and_then(|core| core.split_once('-'))
+                .and_then(|(family, _)| u32::from_str_radix(family, 16).ok());
+            if family.is_some_and(|id| quarantined.contains(&id)) {
+                continue;
+            }
+            files.push(CapturedFile::open(root, Path::new("tables").join(descriptor_file))?);
+        }
+        if !quarantined.is_empty() {
+            files.push(CapturedFile::open(root, crate::recovery::quarantine::FILE_NAME)?);
         }
         for segment in segments {
             let file = CapturedFile::open(root, Path::new("wal").join(format!("{:020}.wal", segment.start)))?;

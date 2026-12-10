@@ -105,6 +105,11 @@ impl Queue {
         let mut live = BTreeSet::new();
         for family in status.families {
             live.insert(family.name.clone());
+            // A quarantined family is never maintained: its published files
+            // are not trustworthy until an operator repairs the store.
+            if family.quarantined.is_some() {
+                continue;
+            }
             // A full run list is repaired before trying to flush this family.
             if family.tables >= crate::version::MAX_TABLES
                 || (policy.compact_above > 0 && family.tables >= policy.compact_above)
