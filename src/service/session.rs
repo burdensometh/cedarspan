@@ -1,5 +1,5 @@
 use super::automation;
-use super::command::{self, Command, Target};
+use super::command::{self, Command, HandoffCommand, Target};
 use super::wire::{self, flag, hex};
 use super::{Permit, ViewQuota};
 use crate::batch::Engine;
@@ -7,6 +7,7 @@ use crate::batch::View;
 use crate::batch::worker::Supervisor;
 use crate::family::Cell;
 use crate::feed::Delivery;
+use crate::handoff::HandoffPage;
 use crate::{Error, Result, Seq};
 use std::fmt::Write;
 use std::path::Path;
@@ -43,9 +44,9 @@ fn append_cell(out: &mut String, view: &View, (family, key): Target) -> Result<(
     Ok(())
 }
 
-fn change_page(delivery: Delivery) -> String {
+fn format_delivery(tag: &str, delivery: Delivery) -> String {
     let mut out = format!(
-        "POLL {} {} {} {}",
+        "{tag} {} {} {} {}",
         delivery.id.unwrap_or(0), delivery.through, delivery.observed, delivery.commits.len()
     );
     for commit in delivery.commits {
@@ -60,6 +61,46 @@ fn change_page(delivery: Delivery) -> String {
                 }
             }
         }
+    }
+    out
+}
+
+fn change_page(delivery: Delivery) -> String {
+    format_delivery("POLL", delivery)
+}
+
+fn handoff_row_token(key: &[u8], seq: Seq, value: &Option<Vec<u8>>) -> String {
+    let cell = match value {
+        None => "!".to_owned(),
+        Some(value) => hex(value),
+    };
+    format!("{}:{seq}:{cell}", hex(key))
+}
+
+fn handoff_page_line(page: HandoffPage) -> String {
+    let mut out = format!(
+        "HANDOFF PAGE {} {} {} {} {}",
+        page.id, page.base, page.family, flag(page.more), page.examined
+    );
+    for row in &page.rows {
+        write!(out, " {}", handoff_row_token(&row.key, row.seq, &row.value)).unwrap();
+    }
+    out
+}
+
+fn handoff_list(engine: &Engine) -> String {
+    let infos = engine.handoff_list();
+    let mut out = format!("HANDOFF LIST {}", infos.len());
+    for handoff in infos {
+        let pending = handoff.pending.map_or(0, |(id, _, _)| id);
+        let (pending_through, pending_count) = handoff.pending.map_or((0, 0), |(_, through, count)| (through, count));
+        write!(
+            out,
+            " H:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            handoff.id, handoff.base, handoff.rows, flag(handoff.complete),
+            handoff.cursor, pending, pending_through, pending_count,
+            handoff.families.join(",")
+        ).unwrap();
     }
     out
 }
@@ -235,6 +276,34 @@ impl Session {
                 let report = engine.checkpoint(root, &destination)?;
                 format!("CHECKPOINT {} {} {}", report.seq, report.files, report.bytes)
             }
+            Command::Handoff(command) => match command {
+                HandoffCommand::Begin { id, selection } => {
+                    let begin = engine.handoff_begin(&id, &selection)?;
+                    format!(
+                        "HANDOFF BEGIN {} {} {} {} {}",
+                        begin.id, begin.base, flag(begin.duplicate), begin.rows,
+                        begin.families.join(",")
+                    )
+                }
+                HandoffCommand::Page { id, family, after, limit } => {
+                    handoff_page_line(engine.handoff_page(&id, &family, after, limit)?)
+                }
+                HandoffCommand::Done { id } => {
+                    let receipt = engine.handoff_complete(&id)?;
+                    format!(
+                        "HANDOFF DONE {} {} {} {}",
+                        id, receipt.base, receipt.rows, flag(receipt.duplicate)
+                    )
+                }
+                HandoffCommand::Poll { id, limit } => {
+                    format_delivery("HANDOFF POLL", engine.handoff_poll(&id, limit)?)
+                }
+                HandoffCommand::Ack { id, delivery } => {
+                    let confirmation = engine.handoff_ack(&id, delivery)?;
+                    format!("HANDOFF ACK {} {}", confirmation.cursor, flag(confirmation.duplicate))
+                }
+                HandoffCommand::List => handoff_list(engine),
+            },
             Command::Auto(command) => automation::execute(maintenance, command)?,
         };
         Ok((output, false))

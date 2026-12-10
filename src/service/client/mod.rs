@@ -1,7 +1,9 @@
 mod consume;
+mod handoff;
 mod snapshot;
 
 pub use consume::{ConsumeOptions, consume};
+pub use handoff::{HandoffOptions, handoff};
 pub use snapshot::{DumpOptions, dump};
 
 use super::wire::{self, Line};

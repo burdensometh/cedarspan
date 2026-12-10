@@ -24,6 +24,16 @@ fn name(value: &str) -> Result<String> {
 
 pub type Target = (String, Vec<u8>);
 
+#[derive(Debug)]
+pub enum HandoffCommand {
+    Begin { id: String, selection: Vec<String> },
+    Page { id: String, family: String, after: Option<Vec<u8>>, limit: usize },
+    Done { id: String },
+    Poll { id: String, limit: usize },
+    Ack { id: String, delivery: u64 },
+    List,
+}
+
 pub enum Command {
     Ping,
     Quit,
@@ -50,10 +60,11 @@ pub enum Command {
     Control,
     Resume,
     Checkpoint(String),
+    Handoff(HandoffCommand),
     Auto(automation::Command),
 }
 
-pub const COMMANDS: &str = "PING QUIT HELP CREATE BATCH PIN UNPIN FAMILIES GET MULTIGET SCAN FLUSH COMPACT STATUS WAL RUNS WAIT SUBSCRIBE UNSUBSCRIBE POLL ACK SUBS CONTROL RESUME CHECKPOINT AUTO";
+pub const COMMANDS: &str = "PING QUIT HELP CREATE BATCH PIN UNPIN FAMILIES GET MULTIGET SCAN FLUSH COMPACT STATUS WAL RUNS WAIT SUBSCRIBE UNSUBSCRIBE POLL ACK SUBS CONTROL RESUME CHECKPOINT HANDOFF AUTO";
 
 fn target(field: &str) -> Result<Target> {
     let (family, key) = field.split_once(':')
@@ -205,6 +216,26 @@ pub fn parse(line: &str) -> Result<Command> {
         ["CONTROL"] => Ok(Command::Control),
         ["RESUME"] => Ok(Command::Resume),
         ["CHECKPOINT", destination] => Ok(Command::Checkpoint(name(destination)?)),
+        ["HANDOFF", "BEGIN", id, selection] => Ok(Command::Handoff(HandoffCommand::Begin {
+            id: name(id)?,
+            selection: selectors(selection)?,
+        })),
+        ["HANDOFF", "PAGE", id, family, after, limit] => Ok(Command::Handoff(HandoffCommand::Page {
+            id: name(id)?,
+            family: name(family)?,
+            after: wire::bound(after)?,
+            limit: number(limit, "handoff page limit")?,
+        })),
+        ["HANDOFF", "DONE", id] => Ok(Command::Handoff(HandoffCommand::Done { id: name(id)? })),
+        ["HANDOFF", "POLL", id, limit] => Ok(Command::Handoff(HandoffCommand::Poll {
+            id: name(id)?,
+            limit: number(limit, "handoff delivery limit")?,
+        })),
+        ["HANDOFF", "ACK", id, identity] => Ok(Command::Handoff(HandoffCommand::Ack {
+            id: name(id)?,
+            delivery: number(identity, "handoff delivery identity")?,
+        })),
+        ["HANDOFF", "LIST"] => Ok(Command::Handoff(HandoffCommand::List)),
         ["AUTO", words @ ..] => automation::parse(words).map(Command::Auto),
         _ => Err(Error::Invalid("unknown command or wrong number of arguments".into())),
     }

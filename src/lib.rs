@@ -3,6 +3,7 @@
 pub mod batch;
 pub mod family;
 pub mod feed;
+pub mod handoff;
 pub mod recovery;
 pub mod service;
 pub mod version;

@@ -1,4 +1,5 @@
 pub mod model;
+mod handoff;
 mod inventory;
 mod maintenance;
 mod subscriptions;
@@ -8,12 +9,13 @@ use self::model::{Change, Commit, MAX_KEY, Receipt, Request, Test};
 use crate::family::range::{Page, Range};
 use crate::family::{Cell, Family, FamilyView, Rows};
 use crate::feed::Book;
+use crate::handoff::HandoffBook;
 use crate::recovery::control::Control;
 use crate::recovery::{self, Owner, Report};
 use crate::version::Manifest;
 use crate::wal::{self, SegmentInfo, Wal};
 use crate::{Error, FamilyId, Result, Seq};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -171,6 +173,7 @@ pub struct Engine {
     writer: Mutex<Wal>,
     maintenance: Mutex<()>,
     feed: Mutex<Book>,
+    handoff: Mutex<HandoffBook>,
     stop_writes: AtomicBool,
     visible: Mutex<Seq>,
     advanced: Condvar,
@@ -189,6 +192,9 @@ impl Engine {
         }
         let root = recovery::canonical_root(root.as_ref())?;
         let opened = recovery::open(&root, options.segment_bytes)?;
+        let handoff = HandoffBook::load(&root)?;
+        let known_families: BTreeSet<FamilyId> = opened.manifest.families.keys().copied().collect();
+        crate::handoff::audit(&handoff.catalog, &opened.history, &known_families)?;
         let names = opened.manifest.families.values().map(|family| {
             (family.name.clone(), family.id)
         }).collect();
@@ -211,6 +217,7 @@ impl Engine {
             writer: Mutex::new(opened.wal),
             maintenance: Mutex::new(()),
             feed: Mutex::new(feed),
+            handoff: Mutex::new(handoff),
             stop_writes: AtomicBool::new(false),
             active_limit: options.active_bytes,
             report: opened.report,

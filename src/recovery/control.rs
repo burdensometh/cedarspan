@@ -13,6 +13,7 @@ pub enum Stage {
     TableReady,
     ManifestSync,
     FeedSync,
+    HandoffSync,
 }
 
 impl fmt::Display for Stage {
@@ -24,6 +25,7 @@ impl fmt::Display for Stage {
             Self::TableReady => "table-ready",
             Self::ManifestSync => "manifest-sync",
             Self::FeedSync => "feed-sync",
+            Self::HandoffSync => "handoff-sync",
         })
     }
 }
@@ -39,6 +41,7 @@ impl FromStr for Stage {
             "table-ready" => Ok(Self::TableReady),
             "manifest-sync" => Ok(Self::ManifestSync),
             "feed-sync" => Ok(Self::FeedSync),
+            "handoff-sync" => Ok(Self::HandoffSync),
             _ => Err(Error::Invalid(format!("unknown storage boundary {name}"))),
         }
     }

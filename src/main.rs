@@ -2,7 +2,7 @@ use cedarspan::batch::{Engine, Options};
 use cedarspan::batch::worker::Policy;
 use cedarspan::family::range::{Direction, Range};
 use cedarspan::recovery::control::Control;
-use cedarspan::service::client::{self, Client, ConsumeOptions, DumpOptions};
+use cedarspan::service::client::{self, Client, ConsumeOptions, DumpOptions, HandoffOptions};
 use cedarspan::service::{self, Settings, wire};
 use cedarspan::{Error, Result, recovery};
 use std::collections::BTreeMap;
@@ -29,7 +29,9 @@ Cedarspan storage service
   dump [--address IP:PORT] [--timeout-ms N] [--families LIST]
        [--lower HEX] [--upper HEX] [--reverse] [--page N]
   consume [--address IP:PORT] [--timeout-ms N] --sub NAME --source NAME --out DIR
-          [--pages N] [--limit N] [--wait-ms N]";
+          [--pages N] [--limit N] [--wait-ms N]
+  handoff [--address IP:PORT] [--timeout-ms N] --id NAME [--out DIR] [--families LIST]
+          [--page N] [--tail N] [--wait-ms N] [--cycles N] [--verify]";
 
 struct Arguments {
     flags: BTreeMap<String, Option<String>>,
@@ -274,6 +276,25 @@ fn consume(mut args: Arguments) -> Result<()> {
     client::consume(&mut connection.open()?, options, io::stdout().lock())
 }
 
+fn handoff(mut args: Arguments) -> Result<()> {
+    let connection = Connection::read(&mut args)?;
+    let options = HandoffOptions {
+        id: args.required("id")?,
+        out: args.value("out").map(PathBuf::from),
+        families: family_list(args.value("families")),
+        page: args.default("page", 256)?,
+        tail_limit: args.default("tail", 16)?,
+        wait_ms: args.default("wait-ms", 0)?,
+        attempts: args.default("cycles", 10_000)?,
+        verify: args.switch("verify"),
+    };
+    if options.wait_ms > 0 && connection.timeout <= Duration::from_millis(options.wait_ms) {
+        return Err(Error::Invalid("client timeout must exceed handoff wait".into()));
+    }
+    args.finish()?;
+    client::handoff(&mut connection.open()?, options, io::stdout().lock())
+}
+
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let mode = args.next();
@@ -290,6 +311,7 @@ fn run() -> Result<()> {
         Some("script") => script(Arguments::parse(args, &["keep-going"])?),
         Some("dump") => dump(Arguments::parse(args, &["reverse"])?),
         Some("consume") => consume(Arguments::parse(args, &[])?),
+        Some("handoff") => handoff(Arguments::parse(args, &["verify"])?),
         Some(mode) => Err(Error::Invalid(format!("unknown mode {mode}"))),
     }
 }
