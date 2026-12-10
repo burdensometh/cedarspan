@@ -1,7 +1,7 @@
 use super::codec::{Decoder, Encoder, checksum};
 use crate::batch::model::{
     Change, Commit, Condition, MAX_CHECKS, MAX_KEY, MAX_OPERATIONS, MAX_TOKEN, MAX_VALUE, Mutation,
-    Request, Test,
+    Prior, Request, Test,
 };
 use crate::{Error, Result, Seq};
 
@@ -125,7 +125,9 @@ fn decode_prepare(input: &mut Decoder<'_>, seq: Seq, digest: u32) -> Result<Prep
         let family = input.string(48)?;
         let key = input.bytes(MAX_KEY)?.to_vec();
         let value = take_value(input)?;
-        changes.push(Change { family: family_id, key: key.clone(), value: value.clone() });
+        // The prior state is reconstructed from the replayed projection in
+        // recovery, so the durable log stays identical for older and newer builds.
+        changes.push(Change { family: family_id, key: key.clone(), prior: Prior::Absent, value: value.clone() });
         writes.push(Mutation { family, key, value });
     }
     let request = Request { token, checks, writes };

@@ -60,8 +60,13 @@ fn matches(sub: &Subscriber, commit: &Commit) -> bool {
 }
 
 fn cost(commit: &Commit) -> usize {
-    96 + commit.request.writes.iter().map(|write| {
+    96 + commit.request.writes.iter().zip(&commit.changes).map(|(write, change)| {
+        let prior = match &change.prior {
+            crate::batch::model::Prior::Absent => 0,
+            crate::batch::model::Prior::Value(value) => value.as_ref().map_or(0, Vec::len),
+        };
         64 + write.family.len() + 2 * (write.key.len() + write.value.as_ref().map_or(0, Vec::len))
+            + 2 * prior + 2
     }).sum::<usize>()
 }
 

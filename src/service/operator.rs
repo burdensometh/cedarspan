@@ -57,6 +57,15 @@ fn row_prefix(out: &mut impl Write, seq: Seq, index: usize, family: &str, key: &
     Ok(())
 }
 
+fn print_prior(prior: &crate::batch::model::Prior) -> String {
+    use crate::batch::model::Prior;
+    match prior {
+        Prior::Absent => "*".into(),
+        Prior::Value(None) => "!".into(),
+        Prior::Value(Some(value)) => super::wire::hex(value),
+    }
+}
+
 pub fn print_log(report: LogWindow, mut output: impl Write) -> Result<()> {
     writeln!(
         output,
@@ -75,11 +84,12 @@ pub fn print_log(report: LogWindow, mut output: impl Write) -> Result<()> {
             commit.request.checks.len(),
             commit.request.writes.len(),
         )?;
-        for (index, write) in commit.request.writes.iter().enumerate() {
+        for (index, (write, change)) in commit.request.writes.iter().zip(&commit.changes).enumerate() {
             row_prefix(&mut output, commit.seq, index, &write.family, &write.key)?;
             match &write.value {
-                Some(value) => writeln!(output, " PUT {}", super::wire::hex(value))?,
-                None => writeln!(output, " DELETE")?,
+                Some(value) => writeln!(output, " PUT {} PRIOR {}", super::wire::hex(value),
+                    print_prior(&change.prior))?,
+                None => writeln!(output, " DELETE PRIOR {}", print_prior(&change.prior))?,
             }
         }
     }

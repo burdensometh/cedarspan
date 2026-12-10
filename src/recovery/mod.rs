@@ -2,7 +2,7 @@ pub mod audit;
 pub mod checkpoint;
 pub mod control;
 
-use crate::batch::model::Commit;
+use crate::batch::model::{Commit, Prior};
 use crate::family::table::Run;
 use crate::family::{Cell, Family, Rows};
 use crate::feed::{self, catalog::Catalog};
@@ -107,6 +107,29 @@ fn validate_history(
     Ok(requests)
 }
 
+/// Rebuild the before-image of every logged change from the retained history.
+///
+/// The WAL stores only the mutation stream, so the prior state is derived by
+/// walking each family's projection in commit order. This keeps every replayed
+/// commit's `prior` identical to what the live engine recorded, regardless of
+/// flush or compaction order, and without adding a new durable field that older
+/// logs would not carry. A repeated key inside one batch sees the value produced
+/// by the earlier mutation, exactly as during commit.
+fn reconstruct_priors(commits: &mut [Arc<Commit>]) {
+    let mut seen: BTreeMap<(FamilyId, Vec<u8>), Option<Vec<u8>>> = BTreeMap::new();
+    for slot in commits.iter_mut() {
+        let commit = Arc::make_mut(slot);
+        for change in &mut commit.changes {
+            let key = (change.family, change.key.clone());
+            change.prior = match seen.get(&key) {
+                Some(value) => Prior::Value(value.clone()),
+                None => Prior::Absent,
+            };
+            seen.insert(key, change.value.clone());
+        }
+    }
+}
+
 fn restore(
     families: &mut BTreeMap<FamilyId, Family>,
     commits: &[Arc<Commit>],
@@ -175,8 +198,9 @@ fn table_orphans(dir: &Path, manifest: &Manifest) -> Result<Vec<String>> {
 }
 
 fn scan(root: &Path, manifest: Manifest) -> Result<Scanned> {
-    let inventory = Inventory::scan(&root.join("wal"))?;
+    let mut inventory = Inventory::scan(&root.join("wal"))?;
     let latest = inventory.commits.last().map_or(0, |commit| commit.seq);
+    reconstruct_priors(&mut inventory.commits);
     let requests = validate_history(&manifest, &inventory.commits)?;
     let mut families = BTreeMap::new();
     let table_dir = root.join("tables");

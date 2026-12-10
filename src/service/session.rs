@@ -43,6 +43,17 @@ fn append_cell(out: &mut String, view: &View, (family, key): Target) -> Result<(
     Ok(())
 }
 
+fn prior_field(prior: &crate::batch::model::Prior) -> String {
+    match prior {
+        // Never existed before this commit.
+        crate::batch::model::Prior::Absent => "*".into(),
+        // Existed as a tombstone.
+        crate::batch::model::Prior::Value(None) => "!".into(),
+        // Existing bytes; empty bytes render as `-`, matching the read cell syntax.
+        crate::batch::model::Prior::Value(Some(value)) => hex(value),
+    }
+}
+
 fn change_page(delivery: Delivery) -> String {
     let mut out = format!(
         "POLL {} {} {} {}",
@@ -50,13 +61,18 @@ fn change_page(delivery: Delivery) -> String {
     );
     for commit in delivery.commits {
         write!(out, " {},{}", commit.seq, commit.request.token.as_deref().unwrap_or("-")).unwrap();
-        for write in &commit.request.writes {
+        for (write, change) in commit.request.writes.iter().zip(&commit.changes) {
+            // Each mutation carries the state of its key immediately before this
+            // commit (or before the preceding mutation on the same key). The
+            // operation's own value is the after-image.
             match &write.value {
                 Some(value) => {
-                    write!(out, ",P:{}:{}:{}", write.family, hex(&write.key), hex(value)).unwrap();
+                    write!(out, ",P:{}:{}:{}:{}", write.family, hex(&write.key),
+                        hex(value), prior_field(&change.prior)).unwrap();
                 }
                 None => {
-                    write!(out, ",D:{}:{}", write.family, hex(&write.key)).unwrap();
+                    write!(out, ",D:{}:{}:{}", write.family, hex(&write.key),
+                        prior_field(&change.prior)).unwrap();
                 }
             }
         }

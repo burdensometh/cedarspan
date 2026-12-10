@@ -4,7 +4,7 @@ mod maintenance;
 mod subscriptions;
 pub mod worker;
 
-use self::model::{Change, Commit, MAX_KEY, Receipt, Request, Test};
+use self::model::{Change, Commit, MAX_KEY, Prior, Receipt, Request, Test};
 use crate::family::range::{Page, Range};
 use crate::family::{Cell, Family, FamilyView, Rows};
 use crate::feed::Book;
@@ -78,10 +78,28 @@ impl State {
             .ok_or_else(|| Error::Limit("commit sequence exhausted".into()))?;
         let mut changes = Vec::with_capacity(request.writes.len());
         let mut rows: BTreeMap<FamilyId, Rows> = BTreeMap::new();
+        // Tracks the value a key carries after the mutations already staged in this
+        // batch, so a repeated key reports the previous mutation's result as its
+        // prior state instead of the committed state.
+        let mut staged: BTreeMap<(FamilyId, Vec<u8>), Option<Vec<u8>>> = BTreeMap::new();
         for write in &request.writes {
             let id = self.family_id(&write.family)?;
+            let slot = (id, write.key.clone());
+            let prior = match staged.get(&slot) {
+                Some(value) => Prior::Value(value.clone()),
+                None => match self.families[&id].get(&write.key) {
+                    Some(cell) => Prior::Value(cell.value.clone()),
+                    None => Prior::Absent,
+                },
+            };
+            staged.insert(slot, write.value.clone());
             rows.entry(id).or_default().insert(write.key.clone(), Cell { seq, value: write.value.clone() });
-            changes.push(Change { family: id, key: write.key.clone(), value: write.value.clone() });
+            changes.push(Change {
+                family: id,
+                key: write.key.clone(),
+                prior,
+                value: write.value.clone(),
+            });
         }
         for (id, entries) in &rows {
             let family = &self.families[id];

@@ -138,7 +138,7 @@ def verify_base(bin_path, root):
             run = writer.req("RUNS a 0 8 VERIFY")
             assert run[:2] == ["RUNS", "1"] and int(run[5]) > 0 and len(run) == 7
             delivery, through, _, entries = poll(writer, "watch", 1)
-            assert through == 1 and entries == ["1,s1,P:a:78:41,P:b:78:42"]
+            assert through == 1 and entries == ["1,s1,P:a:78:41:*,P:b:78:42:*"]
             assert writer.req(f"ACK watch {delivery}") == ["ACK", "1", "0"]
             assert writer.req("CHECKPOINT base")[1] == "2"
             assert writer.req("BATCH extra D:a:78 P:b:7a:46")[1] == "3"
@@ -156,7 +156,7 @@ def verify_base(bin_path, root):
         assert status["latest"] == 2 and status["covered"] == status["replayed"] == 2
         assert conn.req("MULTIGET a:78 b:78 b:7a") == ["MULTIGET", "2", "2:43", "2:44", "*"]
         delivery, through, _, entries = poll(conn, "watch", 1)
-        assert delivery > 0 and through == 2 and entries == ["2,s2,P:a:78:43,P:b:78:44"]
+        assert delivery > 0 and through == 2 and entries == ["2,s2,P:a:78:43:41,P:b:78:44:42"]
     print("public checkpoint, physical runs, snapshots and retained feed: OK", flush=True)
 
 
@@ -242,7 +242,7 @@ def verify_consumer(bin_path, root):
         assert failure.returncode != 0
         srv.check_exit()
     files = list(spool.glob("delivery-*.log"))
-    assert len(files) == 1 and b"1,s1,P:a:78:41,P:b:78:42" in files[0].read_bytes()
+    assert len(files) == 1 and b"1,s1,P:a:78:41:*,P:b:78:42:*" in files[0].read_bytes()
     with Server(bin_path, db) as srv, srv.connect() as conn:
         assert poll(conn, "watch", 1)[0] == 0
         result = subprocess.check_output([*args, "--address", f"{srv.address[0]}:{srv.address[1]}"], text=True)
@@ -292,11 +292,35 @@ def verify_visibility(bin_path, root):
                     assert reader.req("RESUME") == ["RESUME", "1"]
                 assert future.result(timeout=8) == ["BATCH", "2", "0", "2"]
             assert reader.req("WAIT 1 100") == ["WAIT", "2"]
-            assert poll(reader, "watch", 3)[3] == ["2,s2,P:a:78:43,P:b:78:44"]
+            assert poll(reader, "watch", 3)[3] == ["2,s2,P:a:78:43:41,P:b:78:44:42"]
             assert pin.req("GET b 78") == ["GET", "1", "1:42"]
             pin.req("UNPIN")
             assert reader.req("PIN") == ["PIN", "2"]
     print("public commit publication boundary, wakeup and bounded pinned views: OK", flush=True)
+
+
+def verify_before_images(bin_path, root):
+    db = root / "prior"
+    with Server(bin_path, db) as srv, srv.connect() as conn:
+        seed(conn)
+        # Brand-new key, key holding empty bytes, then tombstone, then re-create.
+        assert conn.req("BATCH bi P:a:6b:01 P:b:6b:02 P:a:65:-")[1] == "2"
+        assert conn.req("BATCH bi2 P:a:6b:03 P:a:6b:04 D:a:6b")[1] == "3"
+        assert conn.req("BATCH bi3 P:a:6b:05 D:a:65")[1] == "4"
+    first = None
+    for _ in range(3):
+        with Server(bin_path, db) as srv, srv.connect() as conn:
+            delivery, through, _, commits = poll(conn, "watch", 8)
+            # Commit 2: two new keys, one of them empty bytes, one missing key.
+            assert commits[1] == "2,bi,P:a:6b:01:*,P:b:6b:02:*,P:a:65:-:*"
+            # Commit 3: repeated key chains its before-images; empty bytes precede a delete.
+            assert commits[2] == "3,bi2,P:a:6b:03:01,P:a:6b:04:03,D:a:6b:04"
+            # Commit 4: re-create from tombstone (`!`), empty-byte key deleted reports `-`.
+            assert commits[3] == "4,bi3,P:a:6b:05:!,D:a:65:-"
+            assert delivery > 0 and first in (None, commits)
+            # Leave the delivery unacknowledged so the restart must reproduce it.
+            first = commits
+    print("public before-image states, intra-batch repeats, reopen stability: OK", flush=True)
 
 
 def main():
@@ -307,7 +331,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="cedarspan-public-") as work:
         root = Path(work)
         for check in [verify_base, verify_wal, verify_tables, verify_overlap, verify_consumer,
-                      verify_worker, verify_visibility]:
+                      verify_worker, verify_visibility, verify_before_images]:
             check(executable, root)
 
 

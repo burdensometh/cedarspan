@@ -30,6 +30,15 @@ fn parse_number(field: &str) -> Result<u64> {
     field.parse().map_err(|_| wire::remote_format("delivery boundary"))
 }
 
+/// Validate the before-image sentinel: `*` (never existed), `!` (tombstone), or
+/// hex bytes where `-` denotes empty bytes.
+fn validate_prior(field: &str) -> Result<()> {
+    match field {
+        "*" | "!" => Ok(()),
+        other => wire::value(other).map(|_| ()),
+    }
+}
+
 fn validate_operation(field: &str) -> Result<()> {
     let columns = field.split(':').collect::<Vec<_>>();
     let [kind, family, key, value @ ..] = columns.as_slice() else {
@@ -40,10 +49,11 @@ fn validate_operation(field: &str) -> Result<()> {
     }
     wire::key(key)?;
     match (*kind, value) {
-        ("P", [value]) => {
+        ("P", [value, prior]) => {
             wire::value(value)?;
+            validate_prior(prior)?;
         }
-        ("D", []) => {}
+        ("D", [prior]) => validate_prior(prior)?,
         _ => return Err(wire::remote_format("delivery operation tag")),
     }
     Ok(())

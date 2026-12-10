@@ -87,10 +87,25 @@ impl Request {
     }
 }
 
+/// The state a key had immediately before one commit applied.
+///
+/// `Absent` means no revision of the key existed at all, whereas `Value(None)`
+/// means the key carried a tombstone. An empty byte string is `Value(Some(vec![]))`
+/// and must stay distinguishable from both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Prior {
+    Absent,
+    Value(Option<Vec<u8>>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     pub family: FamilyId,
     pub key: Vec<u8>,
+    /// State of the key before this commit. The first mutation of a key in a batch
+    /// reports the committed state; later mutations on the same key report the
+    /// state produced by the previous mutation in the batch.
+    pub prior: Prior,
     pub value: Option<Vec<u8>>,
 }
 
